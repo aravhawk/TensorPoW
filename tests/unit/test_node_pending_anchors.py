@@ -3,7 +3,9 @@
 An anchor whose PoW and fruit-independent checks pass but which names covered fruits
 not stored yet (directly or through a held parent anchor) is held and connected once
 the fruits arrive. The buffer is capped by count and bytes; anything failing another
-check is rejected outright, never held.
+check is rejected outright, never held. In particular ``utxo_state_root`` commits to the
+parent's post-state, so it is checked before holding whenever the parent is connected,
+and as soon as a held parent connects otherwise.
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ from tensorpow.genesis import GENESIS_CHAIN_ID_TESTNET
 from tensorpow.node import TensorPowConfig, TensorPowNode
 from tensorpow.pow.challenge import GENESIS_PARENT_HASH, PowHeader
 from tensorpow.pow.kernel import FRUIT_TARGET_LE, Backend
+from tensorpow.state.utxo import EMPTY_UTXO_ROOT
 from tests.unit.test_node import (
     _anchor,
     _anchor_many,
@@ -51,8 +54,22 @@ def _phantom(seed: int) -> bytes:
     return bytes([seed]) * HASH_LEN_BYTES
 
 
-def _phantom_anchor(seed: int, *, parent_anchor: bytes, timestamp_ms: int) -> Anchor:
-    return _anchor(_phantom(seed), parent_anchor=parent_anchor, timestamp_ms=timestamp_ms)
+def _phantom_anchor(
+    seed: int,
+    *,
+    parent_anchor: bytes,
+    timestamp_ms: int,
+    utxo_state_root: bytes = EMPTY_UTXO_ROOT,
+) -> Anchor:
+    return _anchor(
+        _phantom(seed),
+        parent_anchor=parent_anchor,
+        timestamp_ms=timestamp_ms,
+        utxo_state_root=utxo_state_root,
+    )
+
+
+_WRONG_ROOT = bytes([0x01]) * HASH_LEN_BYTES
 
 
 def _held(node: TensorPowNode) -> list[bytes]:
@@ -196,8 +213,14 @@ def test_lower_work_anchor_is_refused_when_pending_buffer_is_full(
             node, (fruit.block_hash(),), parent_anchor=genesis.block_hash(), timestamp_ms=3
         )
         assert node.process_anchor(a1)
+        a1_root = node.utxo_set.merkle_root()
         high = [
-            _phantom_anchor(0x50 + i, parent_anchor=a1.block_hash(), timestamp_ms=4 + i)
+            _phantom_anchor(
+                0x50 + i,
+                parent_anchor=a1.block_hash(),
+                timestamp_ms=4 + i,
+                utxo_state_root=a1_root,
+            )
             for i in range(3)
         ]
         assert node.process_anchor(high[0]).pending
@@ -287,25 +310,142 @@ def test_only_missing_covered_fruit_failures_are_held(tmp_path: Path) -> None:
         no_pow.close()
 
 
+def test_wrong_utxo_root_on_connected_parent_is_rejected_not_held(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(node_module, "MAX_PENDING_ANCHORS", 1)
+    genesis = _genesis_anchor()
+    fruit = _fruit((_coinbase_tx(94).to_bytes(),), latest_anchor=genesis.block_hash())
+    bad_root = _anchor(
+        fruit.block_hash(),
+        parent_anchor=genesis.block_hash(),
+        timestamp_ms=2,
+        utxo_state_root=_WRONG_ROOT,
+    )
+    bad_child = _phantom_anchor(0x29, parent_anchor=bad_root.block_hash(), timestamp_ms=3)
+    node = _node(tmp_path / "node")
+    try:
+        assert node.process_anchor(genesis)
+
+        # The covered fruit is missing, but the root commits to genesis's post-state,
+        # which is known: the anchor is rejected outright and never buffered.
+        rejected = node.process_anchor(bad_root)
+        assert (rejected.accepted, rejected.pending, rejected.reason) == (
+            False,
+            False,
+            "bad_utxo_state_root",
+        )
+        assert _held(node) == []
+        assert node._pending_by_fruit == {}
+        assert node._pending_anchor_bytes == 0
+        # Its child therefore has no parent to wait behind.
+        orphan = node.process_anchor(bad_child)
+        assert orphan.reason == "missing_anchor_parent" and not orphan.pending
+        assert _held(node) == []
+
+        # A valid waiting anchor fills the (one-slot) buffer; an equal-work bad-root
+        # anchor must not evict it.
+        waiting = _phantom_anchor(0x2A, parent_anchor=genesis.block_hash(), timestamp_ms=4)
+        assert node.process_anchor(waiting).pending
+        evictor = _phantom_anchor(
+            0x2B,
+            parent_anchor=genesis.block_hash(),
+            timestamp_ms=5,
+            utxo_state_root=_WRONG_ROOT,
+        )
+        refused = node.process_anchor(evictor)
+        assert refused.reason == "bad_utxo_state_root" and not refused.pending
+        assert _held(node) == [waiting.block_hash()]
+        assert set(node._pending_by_fruit) == {_phantom(0x2A)}
+
+        # The fruit arrives: nothing was held for it, and nothing connects.
+        assert node.process_fruit(fruit)
+        assert node.get_block(bad_root.block_hash()) is None
+        assert _held(node) == [waiting.block_hash()]
+        # A good anchor for the same fruit is still accepted normally.
+        good = _anchor(fruit.block_hash(), parent_anchor=genesis.block_hash(), timestamp_ms=6)
+        assert node.process_anchor(good)
+    finally:
+        node.close()
+
+
+def test_held_child_with_wrong_root_is_dropped_when_its_parent_connects(
+    tmp_path: Path,
+) -> None:
+    genesis = _genesis_anchor()
+    fruit = _fruit((_coinbase_tx(95).to_bytes(),), latest_anchor=genesis.block_hash())
+    parent = _anchor(fruit.block_hash(), parent_anchor=genesis.block_hash(), timestamp_ms=2)
+    builder = _node(tmp_path / "builder")
+    try:
+        assert builder.process_anchor(genesis)
+        assert builder.process_fruit(fruit)
+        assert builder.process_anchor(parent)
+        parent_root = builder.utxo_set.merkle_root()
+    finally:
+        builder.close()
+    assert parent_root != _WRONG_ROOT
+
+    # Both children still wait for their own (never-arriving) covered fruits when the
+    # parent connects, so only the parent-state check can tell them apart.
+    bad_child = _phantom_anchor(
+        0x2C, parent_anchor=parent.block_hash(), timestamp_ms=3, utxo_state_root=_WRONG_ROOT
+    )
+    bad_grandchild = _phantom_anchor(
+        0x2D, parent_anchor=bad_child.block_hash(), timestamp_ms=4, utxo_state_root=_WRONG_ROOT
+    )
+    good_child = _phantom_anchor(
+        0x2E, parent_anchor=parent.block_hash(), timestamp_ms=5, utxo_state_root=parent_root
+    )
+    node = _node(tmp_path / "node")
+    try:
+        assert node.process_anchor(genesis)
+        assert node.process_anchor(parent).pending
+        # With the parent only held, its post-state is unknown: the children are held.
+        for anchor in (bad_child, bad_grandchild, good_child):
+            assert node.process_anchor(anchor).pending
+        assert _held(node) == [
+            parent.block_hash(),
+            bad_child.block_hash(),
+            bad_grandchild.block_hash(),
+            good_child.block_hash(),
+        ]
+
+        assert node.process_fruit(fruit)
+        assert node.get_block(parent.block_hash()) == parent.serialize()
+        # The wrong-root child and its held descendant are dropped on retry; the valid
+        # child stays held for its own fruit, now with its parent-state checks done.
+        assert _held(node) == [good_child.block_hash()]
+        assert node._pending_anchors[good_child.block_hash()].parent_state_checked
+        assert set(node._pending_by_fruit) == {_phantom(0x2E)}
+        assert node._pending_anchor_bytes == good_child.body_size_bytes()
+        assert node.get_block(bad_child.block_hash()) is None
+        assert node.get_block(bad_grandchild.block_hash()) is None
+    finally:
+        node.close()
+
+
 def test_held_anchor_failing_full_validation_is_dropped_with_descendants(
     tmp_path: Path,
 ) -> None:
     genesis = _genesis_anchor()
     fruit = _fruit((_coinbase_tx(93).to_bytes(),), latest_anchor=genesis.block_hash())
-    bad_root = _anchor(
+    # The root is right, but the fee floor depends on the covered fruits' load, so the
+    # mismatch is only caught once the fruit arrives.
+    bad_floor = _anchor(
         fruit.block_hash(),
         parent_anchor=genesis.block_hash(),
         timestamp_ms=2,
-        utxo_state_root=bytes([0x01]) * HASH_LEN_BYTES,
+        fee_floor_matoms_per_kb=5,
     )
-    child = _phantom_anchor(0x27, parent_anchor=bad_root.block_hash(), timestamp_ms=3)
+    child = _phantom_anchor(0x27, parent_anchor=bad_floor.block_hash(), timestamp_ms=3)
     node = _node(tmp_path / "node")
     try:
         assert node.process_anchor(genesis)
-        assert node.process_anchor(bad_root).pending
+        assert node.process_anchor(bad_floor).pending
         assert node.process_anchor(child).pending
         assert node.process_fruit(fruit)
-        assert node.get_block(bad_root.block_hash()) is None
+        assert node.get_block(bad_floor.block_hash()) is None
         assert _held(node) == []
         assert node._pending_by_fruit == {}
         assert node._pending_anchor_bytes == 0

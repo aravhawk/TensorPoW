@@ -151,6 +151,9 @@ class _PendingAnchor:
     body_bytes: int
     sequence: int
     missing_fruits: set[bytes]
+    # True once the header's parent-state commitments (``utxo_state_root``) were checked
+    # against the connected parent. False only while the parent itself is held.
+    parent_state_checked: bool
 
 
 @dataclass(slots=True)
@@ -674,8 +677,10 @@ class TensorPowNode:
 
         An anchor whose only unmet dependency is covered fruits this node has not stored
         yet (directly, or through a held parent anchor) is not rejected: once its PoW and
-        every check that does not need those fruits pass, it is held in a bounded
-        pending buffer (see ``MAX_PENDING_ANCHORS``) and the result has ``pending`` set.
+        every check that does not need those fruits pass (including ``utxo_state_root``
+        against the parent's post-state whenever the parent is connected), it is held in
+        a bounded pending buffer (see ``MAX_PENDING_ANCHORS``) and the result has
+        ``pending`` set. An anchor that fails those checks never enters the buffer.
         Each accepted fruit retries the held anchors that were waiting for it, so the
         state a node reaches does not depend on whether a covered fruit arrived before or
         after the anchor covering it. Anchors failing any other check are rejected.
@@ -743,8 +748,22 @@ class TensorPowNode:
             target=target,
             cumulative_work=parent_cumulative_work + anchor_work_weight(target),
         )
-        if missing_fruits or anchor.header.parent_anchor in self._pending_anchors:
-            return self._hold_pending_anchor(anchor, anchor_hash, anchor_meta, missing_fruits)
+        parent_held = anchor.header.parent_anchor in self._pending_anchors
+        if missing_fruits or parent_held:
+            # Never hold an anchor that is already provably invalid: with the parent
+            # connected, its post-state is known and the commitments to it can be
+            # checked now, so a bad anchor cannot occupy (or evict from) the buffer.
+            if not parent_held:
+                parent_state_error = self._anchor_parent_state_error(anchor)
+                if parent_state_error is not None:
+                    return NodeResult.reject(parent_state_error)
+            return self._hold_pending_anchor(
+                anchor,
+                anchor_hash,
+                anchor_meta,
+                missing_fruits,
+                parent_state_checked=not parent_held,
+            )
 
         branch_state = self._rebuild_anchor_branch_state(anchor.header.parent_anchor)
         if branch_state is None:
@@ -790,8 +809,14 @@ class TensorPowNode:
         anchor_hash: bytes,
         meta: _AnchorMeta,
         missing_fruits: frozenset[bytes],
+        *,
+        parent_state_checked: bool,
     ) -> NodeResult:
-        """Hold a PoW-verified anchor in the bounded pending buffer, evicting if full."""
+        """Hold a PoW-verified anchor in the bounded pending buffer, evicting if full.
+
+        Callers have already run every check that does not need the missing covered
+        fruits (including the parent-state checks when the parent is connected).
+        """
 
         body_bytes = anchor.body_size_bytes()
         self._pending_sequence += 1
@@ -801,6 +826,7 @@ class TensorPowNode:
             body_bytes=body_bytes,
             sequence=self._pending_sequence,
             missing_fruits=set(missing_fruits),
+            parent_state_checked=parent_state_checked,
         )
         protected = self._pending_ancestors(anchor.header.parent_anchor)
         while (
@@ -824,6 +850,21 @@ class TensorPowNode:
         for fruit_hash in entry.missing_fruits:
             self._pending_by_fruit.setdefault(fruit_hash, set()).add(anchor_hash)
         return NodeResult.held("missing_covered_fruit", anchor_hash)
+
+    def _anchor_parent_state_error(self, anchor: Anchor) -> str | None:
+        """Check the header's commitments to its connected parent's post-state.
+
+        ``utxo_state_root`` commits to the parent's UTXO set, which does not depend on
+        this anchor's covered fruits, so it can be checked before they arrive. Caller
+        holds the state lock and has checked that the parent anchor is connected.
+        """
+
+        parent_state = self._branch_state_view(anchor.header.parent_anchor)
+        if parent_state is None:
+            return "missing_anchor_parent"
+        if anchor.header.utxo_state_root != parent_state.utxo_set.merkle_root():
+            return "bad_utxo_state_root"
+        return None
 
     def _pending_ancestors(self, anchor_hash: bytes) -> set[bytes]:
         ancestors: set[bytes] = set()
@@ -870,9 +911,29 @@ class TensorPowNode:
         Caller holds the state lock. Ready anchors are retried earliest-held first; a
         connected anchor may make its held children ready. A held anchor that fails
         full validation is dropped along with its held descendants.
+
+        A held anchor whose parent was itself held when it arrived gets its
+        parent-state checks as soon as that parent connects, even if it still waits for
+        its own covered fruits, and is dropped (with its held descendants) if they fail.
         """
 
         while True:
+            unchecked = next(
+                (
+                    held_hash
+                    for held_hash, held in self._pending_anchors.items()
+                    if not held.parent_state_checked
+                    and held.anchor.header.parent_anchor not in self._pending_anchors
+                ),
+                None,
+            )
+            if unchecked is not None:
+                held_entry = self._pending_anchors[unchecked]
+                if self._anchor_parent_state_error(held_entry.anchor) is None:
+                    held_entry.parent_state_checked = True
+                else:
+                    self._drop_pending_anchor(unchecked)
+                continue
             ready = next(
                 (
                     held_hash
