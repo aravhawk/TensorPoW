@@ -1781,3 +1781,54 @@ def test_anchor_template_refuses_covered_sets_over_the_anchor_body_bound(
             node.anchor_template(genesis.block_hash(), (fruit.block_hash(),))
     finally:
         node.close()
+
+
+@pytest.mark.parametrize(
+    "leftover",
+    ["utxo", "shard_tree", "mempool", "fee_floors", "headers", "dag"],
+)
+def test_unversioned_store_with_leftover_state_but_no_bodies_is_refused(
+    tmp_path: Path,
+    leftover: str,
+) -> None:
+    """An empty bodies column alone must not make an old store look fresh."""
+
+    from tensorpow.storage import (
+        COLUMN_DAG,
+        COLUMN_FEE_FLOORS,
+        COLUMN_HEADERS,
+        COLUMN_SHARD_TREE,
+        RocksDBStore,
+    )
+
+    stale_utxo = UTXO(
+        outpoint=Outpoint(bytes.fromhex("44" * 32), 0),
+        amount_matoms=5_000,
+        template_id=TEMPLATE_PKH,
+        owner_pubkey_hash=bytes(32),
+        payload=bytes(32),
+    )
+    store = RocksDBStore(tmp_path / leftover / "rocksdb")
+    if leftover == "utxo":
+        store.put_utxo(stale_utxo)
+    elif leftover == "shard_tree":
+        store.put(COLUMN_SHARD_TREE, b"current", ShardTree().serialize())
+    elif leftover == "mempool":
+        store.put(COLUMN_MEMPOOL, bytes.fromhex("45" * 32), _coinbase_tx(97).to_bytes())
+    elif leftover == "fee_floors":
+        store.put(COLUMN_FEE_FLOORS, (0).to_bytes(4, "little"), (9).to_bytes(8, "little"))
+    elif leftover == "headers":
+        store.put(COLUMN_HEADERS, bytes(32), b"old-header")
+    else:
+        store.put(COLUMN_DAG, node_module.ANCHOR_TIP_KEY, bytes(32))
+    store.close()
+
+    with pytest.raises(node_module.IncompatibleDataDirError, match="unversioned"):
+        _node(tmp_path / leftover)
+
+    # Refusal must not stamp the store, so it stays refused on every later start.
+    reopened = RocksDBStore(tmp_path / leftover / "rocksdb")
+    try:
+        assert reopened.get(COLUMN_DAG, node_module.CONSENSUS_RULES_VERSION_KEY) is None
+    finally:
+        reopened.close()

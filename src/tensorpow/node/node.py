@@ -75,6 +75,7 @@ from tensorpow.storage import (
     COLUMN_SHARD_TREE,
     COLUMN_UTXO,
     STORAGE_COLUMNS,
+    STORAGE_META_KEY,
     BatchDelete,
     BatchPut,
     RocksDBStore,
@@ -2125,11 +2126,19 @@ class IncompatibleDataDirError(RuntimeError):
 
 
 def _require_consensus_rules_version(store: RocksDBStore) -> None:
+    """Stamp a fresh data dir with this rules revision; refuse anything else.
+
+    An unversioned store is "fresh" only if it holds no state at all: every column is
+    empty except the storage-format marker that ``RocksDBStore`` itself writes. Any
+    leftover bodies, headers, UTXOs, shard tree, fee floors, mempool rows or DAG
+    metadata were written under other rules and must not be loaded.
+    """
+
     stored = store.get(COLUMN_DAG, CONSENSUS_RULES_VERSION_KEY)
     expected = _u64(CONSENSUS_RULES_VERSION)
     if stored == expected:
         return
-    if stored is None and next(store.items(COLUMN_BODIES), None) is None:
+    if stored is None and _store_is_fresh(store):
         store.put(COLUMN_DAG, CONSENSUS_RULES_VERSION_KEY, expected)
         return
     found = "unversioned" if stored is None else str(_decode_u64_or_zero(stored))
@@ -2137,6 +2146,15 @@ def _require_consensus_rules_version(store: RocksDBStore) -> None:
         f"data dir was written under consensus rules {found}, this node implements "
         f"{CONSENSUS_RULES_VERSION}; move it aside and resync"
     )
+
+
+def _store_is_fresh(store: RocksDBStore) -> bool:
+    for column in STORAGE_COLUMNS:
+        for key, _value in store.items(column):
+            if column == COLUMN_DAG and key == STORAGE_META_KEY:
+                continue
+            return False
+    return True
 
 
 def _require_table(raw: dict[str, object], name: str) -> dict[str, object]:
