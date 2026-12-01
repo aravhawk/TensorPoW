@@ -111,6 +111,18 @@ BRANCH_STATE_CACHE_SIZE: Final[int] = 8
 # A data dir written under different rules is refused instead of being reinterpreted.
 CONSENSUS_RULES_VERSION: Final[int] = 2
 CONSENSUS_RULES_VERSION_KEY: Final[bytes] = b"meta:consensus-rules-version"
+# Pending-anchor buffer (node policy, not consensus). An anchor whose PoW and every
+# check that does not need its covered fruits pass, but which names covered fruits not
+# stored yet (directly, or through a held parent anchor), is held in memory and retried
+# as those fruits arrive, so honest nodes converge whatever order fruits and anchors
+# arrive in. The buffer holds at most MAX_PENDING_ANCHORS anchors totalling at most
+# MAX_PENDING_ANCHOR_BYTES serialized bytes. When a new anchor does not fit, held anchors
+# are evicted lowest cumulative work first, earliest-held first among equal work (never
+# the new anchor's own held ancestors), together with their held descendants; the new
+# anchor is refused instead if it has less work than every evictable entry.
+MAX_PENDING_ANCHORS: Final[int] = 16
+MAX_PENDING_ANCHOR_BYTES: Final[int] = 4 * MAX_ANCHOR_BODY_BYTES
+REASON_ANCHOR_PENDING_FULL: Final[str] = "anchor_pending_buffer_full"
 U256_BYTES: Final[int] = 32
 ANCHOR_META_BYTES: Final[int] = U64_BYTES + HASH_LEN_BYTES + U256_BYTES
 
@@ -128,6 +140,17 @@ class _AnchorMeta:
     height: int
     target: bytes
     cumulative_work: int
+
+
+@dataclass(slots=True)
+class _PendingAnchor:
+    """A PoW-verified anchor waiting for covered fruits (or a held parent anchor)."""
+
+    anchor: Anchor
+    meta: _AnchorMeta
+    body_bytes: int
+    sequence: int
+    missing_fruits: set[bytes]
 
 
 @dataclass(slots=True)
@@ -307,6 +330,7 @@ class NodeResult:
     accepted: bool
     reason: str | None = None
     object_hash: bytes | None = None
+    pending: bool = False
 
     @classmethod
     def ok(cls, object_hash: bytes | None = None) -> NodeResult:
@@ -315,6 +339,12 @@ class NodeResult:
     @classmethod
     def reject(cls, reason: str) -> NodeResult:
         return cls(accepted=False, reason=reason)
+
+    @classmethod
+    def held(cls, reason: str, object_hash: bytes) -> NodeResult:
+        """Not accepted yet: held until its missing dependencies arrive."""
+
+        return cls(accepted=False, reason=reason, object_hash=object_hash, pending=True)
 
     def __bool__(self) -> bool:
         return self.accepted
@@ -350,6 +380,10 @@ class TensorPowNode:
         self.network_node: LibP2PNode | None = None
         self._fruit_dag_cache: BlockDAG | None = None
         self._branch_state_cache: OrderedDict[bytes, _AnchorBranchState] = OrderedDict()
+        self._pending_anchors: dict[bytes, _PendingAnchor] = {}
+        self._pending_by_fruit: dict[bytes, set[bytes]] = {}
+        self._pending_anchor_bytes = 0
+        self._pending_sequence = 0
         self._ensure_kind_index()
         self._running = False
         self._stop_event = asyncio.Event()
@@ -570,6 +604,13 @@ class TensorPowNode:
             self._add_fruit_to_dag_cache(fruit_hash, fruit)
             for confirmed in txs:
                 self.mempool.remove(confirmed.tx_id())
+            waiting = self._pending_by_fruit.pop(fruit_hash, None)
+            if waiting:
+                for pending_hash in waiting:
+                    entry = self._pending_anchors.get(pending_hash)
+                    if entry is not None:
+                        entry.missing_fruits.discard(fruit_hash)
+                self._retry_pending_anchors()
             return NodeResult.ok(fruit_hash)
 
     def _fruit_precheck(
@@ -630,6 +671,14 @@ class TensorPowNode:
         """Apply one validated anchor body to local state.
 
         As for fruits, PoW is verified outside the state lock and charged to ``peer_id``.
+
+        An anchor whose only unmet dependency is covered fruits this node has not stored
+        yet (directly, or through a held parent anchor) is not rejected: once its PoW and
+        every check that does not need those fruits pass, it is held in a bounded
+        pending buffer (see ``MAX_PENDING_ANCHORS``) and the result has ``pending`` set.
+        Each accepted fruit retries the held anchors that were waiting for it, so the
+        state a node reaches does not depend on whether a covered fruit arrived before or
+        after the anchor covering it. Anchors failing any other check are rejected.
         """
 
         if not isinstance(anchor, Anchor):
@@ -640,10 +689,10 @@ class TensorPowNode:
         anchor_hash = anchor.block_hash()
         is_genesis_anchor = anchor.genesis_commitment != bytes(HASH_LEN_BYTES)
         with self._state_lock:
-            precheck_error = self._anchor_precheck(anchor, anchor_hash)
+            precheck_error, _missing = self._anchor_precheck(anchor, anchor_hash)
             pow_target = None
             if precheck_error is None and not is_genesis_anchor:
-                _height, pow_target, _work = self._anchor_position(anchor)
+                _height, pow_target, _work = self._anchor_position(anchor, include_pending=True)
                 if pow_target is None:
                     precheck_error = "missing_anchor_parent"
         if precheck_error is not None:
@@ -659,70 +708,202 @@ class TensorPowNode:
                 return NodeResult.reject(pow_error)
 
         with self._state_lock:
-            precheck_error = self._anchor_precheck(anchor, anchor_hash)
-            if precheck_error is not None:
-                return NodeResult.reject(precheck_error)
-            try:
-                next_tree = ShardTree.deserialize(anchor.shard_tree_bytes)
-            except (TypeError, ValueError):
-                return NodeResult.reject("bad_shard_tree")
-            if tuple(entry.shard_id for entry in anchor.fee_floor_entries) != tuple(
-                next_tree.leaf_shard_ids
-            ):
-                return NodeResult.reject("bad_fee_floor_entries")
+            result = self._connect_or_hold_anchor(anchor, anchor_hash)
+            if result.accepted:
+                self._retry_pending_anchors()
+            return result
 
-            anchor_height, target, parent_cumulative_work = self._anchor_position(anchor)
-            if anchor_height is None or target is None or parent_cumulative_work is None:
-                return NodeResult.reject("missing_anchor_parent")
-            branch_state = self._rebuild_anchor_branch_state(anchor.header.parent_anchor)
-            if branch_state is None:
-                return NodeResult.reject("missing_anchor_parent")
-            apply_result = self._apply_anchor_to_branch(
-                anchor,
-                anchor_hash=anchor_hash,
-                anchor_height=anchor_height,
-                anchor_target=target,
-                state=branch_state,
-            )
-            if apply_result is not None:
-                return NodeResult.reject(apply_result)
+    def _connect_or_hold_anchor(self, anchor: Anchor, anchor_hash: bytes) -> NodeResult:
+        """Apply an anchor whose PoW is verified, or hold it for missing covered fruits.
 
-            anchor_meta = _AnchorMeta(
-                height=anchor_height,
-                target=target,
-                cumulative_work=parent_cumulative_work + anchor_work_weight(target),
-            )
-            best_tip = self._best_anchor_tip(extra=(anchor_hash, anchor_meta))
-            puts = [
-                BatchPut(COLUMN_HEADERS, anchor_hash, anchor.header.serialize()),
-                BatchPut(COLUMN_BODIES, anchor_hash, anchor.serialize()),
-                BatchPut(
-                    COLUMN_DAG,
-                    _anchor_meta_key(anchor_hash),
-                    _encode_anchor_meta(anchor_meta),
-                ),
-                BatchPut(COLUMN_DAG, ANCHOR_KIND_PREFIX + anchor_hash, b""),
+        Caller holds the state lock. PoW is not re-checked here: the target is a pure
+        function of the (immutable) parent branch, so a held anchor retried later meets
+        the same target it was verified against.
+        """
+
+        precheck_error, missing_fruits = self._anchor_precheck(anchor, anchor_hash)
+        if precheck_error is not None:
+            return NodeResult.reject(precheck_error)
+        try:
+            next_tree = ShardTree.deserialize(anchor.shard_tree_bytes)
+        except (TypeError, ValueError):
+            return NodeResult.reject("bad_shard_tree")
+        if tuple(entry.shard_id for entry in anchor.fee_floor_entries) != tuple(
+            next_tree.leaf_shard_ids
+        ):
+            return NodeResult.reject("bad_fee_floor_entries")
+
+        anchor_height, target, parent_cumulative_work = self._anchor_position(
+            anchor, include_pending=True
+        )
+        if anchor_height is None or target is None or parent_cumulative_work is None:
+            return NodeResult.reject("missing_anchor_parent")
+        anchor_meta = _AnchorMeta(
+            height=anchor_height,
+            target=target,
+            cumulative_work=parent_cumulative_work + anchor_work_weight(target),
+        )
+        if missing_fruits or anchor.header.parent_anchor in self._pending_anchors:
+            return self._hold_pending_anchor(anchor, anchor_hash, anchor_meta, missing_fruits)
+
+        branch_state = self._rebuild_anchor_branch_state(anchor.header.parent_anchor)
+        if branch_state is None:
+            return NodeResult.reject("missing_anchor_parent")
+        apply_result = self._apply_anchor_to_branch(
+            anchor,
+            anchor_hash=anchor_hash,
+            anchor_height=anchor_height,
+            anchor_target=target,
+            state=branch_state,
+        )
+        if apply_result is not None:
+            return NodeResult.reject(apply_result)
+
+        best_tip = self._best_anchor_tip(extra=(anchor_hash, anchor_meta))
+        puts = [
+            BatchPut(COLUMN_HEADERS, anchor_hash, anchor.header.serialize()),
+            BatchPut(COLUMN_BODIES, anchor_hash, anchor.serialize()),
+            BatchPut(
+                COLUMN_DAG,
+                _anchor_meta_key(anchor_hash),
+                _encode_anchor_meta(anchor_meta),
+            ),
+            BatchPut(COLUMN_DAG, ANCHOR_KIND_PREFIX + anchor_hash, b""),
+        ]
+        deletes: list[BatchDelete] = []
+        if best_tip == anchor_hash:
+            active_batch = self._active_chain_batch(anchor_hash, branch_state)
+            puts.extend(active_batch.puts)
+            deletes.extend(active_batch.deletes)
+
+        self.store.write_batch(StorageBatch(puts=tuple(puts), deletes=tuple(deletes)))
+        self._cache_branch_state(anchor_hash, branch_state)
+        if best_tip == anchor_hash:
+            self.shard_tree = branch_state.shard_tree
+            self.utxo_set = branch_state.utxo_set
+            self.mempool = self._rebuild_mempool(self.store.mempool_txs())
+        return NodeResult.ok(anchor_hash)
+
+    def _hold_pending_anchor(
+        self,
+        anchor: Anchor,
+        anchor_hash: bytes,
+        meta: _AnchorMeta,
+        missing_fruits: frozenset[bytes],
+    ) -> NodeResult:
+        """Hold a PoW-verified anchor in the bounded pending buffer, evicting if full."""
+
+        body_bytes = anchor.body_size_bytes()
+        self._pending_sequence += 1
+        entry = _PendingAnchor(
+            anchor=anchor,
+            meta=meta,
+            body_bytes=body_bytes,
+            sequence=self._pending_sequence,
+            missing_fruits=set(missing_fruits),
+        )
+        protected = self._pending_ancestors(anchor.header.parent_anchor)
+        while (
+            len(self._pending_anchors) + 1 > MAX_PENDING_ANCHORS
+            or self._pending_anchor_bytes + body_bytes > MAX_PENDING_ANCHOR_BYTES
+        ):
+            victims = [
+                (held.meta.cumulative_work, held.sequence, held_hash)
+                for held_hash, held in self._pending_anchors.items()
+                if held_hash not in protected
             ]
-            deletes: list[BatchDelete] = []
-            if best_tip == anchor_hash:
-                active_batch = self._active_chain_batch(anchor_hash, branch_state)
-                puts.extend(active_batch.puts)
-                deletes.extend(active_batch.deletes)
+            if not victims:
+                return NodeResult.reject(REASON_ANCHOR_PENDING_FULL)
+            victim_work, _victim_sequence, victim_hash = min(victims)
+            if meta.cumulative_work < victim_work:
+                return NodeResult.reject(REASON_ANCHOR_PENDING_FULL)
+            self._drop_pending_anchor(victim_hash)
 
-            self.store.write_batch(StorageBatch(puts=tuple(puts), deletes=tuple(deletes)))
-            self._cache_branch_state(anchor_hash, branch_state)
-            if best_tip == anchor_hash:
-                self.shard_tree = branch_state.shard_tree
-                self.utxo_set = branch_state.utxo_set
-                self.mempool = self._rebuild_mempool(self.store.mempool_txs())
-            return NodeResult.ok(anchor_hash)
+        self._pending_anchors[anchor_hash] = entry
+        self._pending_anchor_bytes += body_bytes
+        for fruit_hash in entry.missing_fruits:
+            self._pending_by_fruit.setdefault(fruit_hash, set()).add(anchor_hash)
+        return NodeResult.held("missing_covered_fruit", anchor_hash)
 
-    def _anchor_precheck(self, anchor: Anchor, anchor_hash: bytes) -> str | None:
+    def _pending_ancestors(self, anchor_hash: bytes) -> set[bytes]:
+        ancestors: set[bytes] = set()
+        current = anchor_hash
+        while current in self._pending_anchors and current not in ancestors:
+            ancestors.add(current)
+            current = self._pending_anchors[current].anchor.header.parent_anchor
+        return ancestors
+
+    def _remove_pending_entry(self, anchor_hash: bytes) -> _PendingAnchor | None:
+        entry = self._pending_anchors.pop(anchor_hash, None)
+        if entry is None:
+            return None
+        self._pending_anchor_bytes -= entry.body_bytes
+        for fruit_hash in entry.missing_fruits:
+            waiting = self._pending_by_fruit.get(fruit_hash)
+            if waiting is not None:
+                waiting.discard(anchor_hash)
+                if not waiting:
+                    del self._pending_by_fruit[fruit_hash]
+        return entry
+
+    def _drop_pending_anchor(self, anchor_hash: bytes) -> None:
+        """Remove a held anchor and every held anchor that descends from it."""
+
+        doomed = [anchor_hash]
+        while doomed:
+            current = doomed.pop()
+            self._remove_pending_entry(current)
+            doomed.extend(
+                held_hash
+                for held_hash, held in self._pending_anchors.items()
+                if held.anchor.header.parent_anchor == current
+            )
+
+    def _clear_pending_anchors(self) -> None:
+        self._pending_anchors.clear()
+        self._pending_by_fruit.clear()
+        self._pending_anchor_bytes = 0
+
+    def _retry_pending_anchors(self) -> None:
+        """Connect held anchors whose covered fruits and parent anchor are now stored.
+
+        Caller holds the state lock. Ready anchors are retried earliest-held first; a
+        connected anchor may make its held children ready. A held anchor that fails
+        full validation is dropped along with its held descendants.
+        """
+
+        while True:
+            ready = next(
+                (
+                    held_hash
+                    for held_hash, held in self._pending_anchors.items()
+                    if not held.missing_fruits
+                    and held.anchor.header.parent_anchor not in self._pending_anchors
+                ),
+                None,
+            )
+            if ready is None:
+                return
+            entry = self._remove_pending_entry(ready)
+            assert entry is not None
+            result = self._connect_or_hold_anchor(entry.anchor, ready)
+            if not result.accepted and not result.pending:
+                self._drop_pending_anchor(ready)
+
+    def _anchor_precheck(
+        self,
+        anchor: Anchor,
+        anchor_hash: bytes,
+    ) -> tuple[str | None, frozenset[bytes]]:
+        """Cheap admission checks; returns (error, covered fruits not stored yet)."""
+
         if self.store.get_body_bytes(anchor_hash) is not None:
             if anchor.genesis_commitment != bytes(HASH_LEN_BYTES):
-                return "genesis_not_first"
-            return "duplicate_anchor"
-        return self._validate_anchor_dependencies(anchor, verify_pow=False)
+                return "genesis_not_first", frozenset()
+            return "duplicate_anchor", frozenset()
+        if anchor_hash in self._pending_anchors:
+            return "duplicate_pending_anchor", frozenset()
+        return self._check_anchor_dependencies(anchor, verify_pow=False, allow_pending=True)
 
     def _validate_anchor_dependencies(
         self,
@@ -730,41 +911,73 @@ class TensorPowNode:
         *,
         verify_pow: bool = True,
     ) -> str | None:
+        error, missing = self._check_anchor_dependencies(
+            anchor, verify_pow=verify_pow, allow_pending=False
+        )
+        if error is None and missing:
+            return "missing_covered_fruit"
+        return error
+
+    def _check_anchor_dependencies(
+        self,
+        anchor: Anchor,
+        *,
+        verify_pow: bool,
+        allow_pending: bool,
+    ) -> tuple[str | None, frozenset[bytes]]:
+        """Check what can be checked from stored (and, if allowed, held) data.
+
+        Returns (error, covered fruits not stored yet). With ``allow_pending`` the
+        parent anchor may be a held anchor, and a parent candidate may be missing only
+        if it is itself a missing covered fruit of this anchor or of a held ancestor.
+        """
+
+        none: frozenset[bytes] = frozenset()
         is_genesis_anchor = anchor.genesis_commitment != bytes(HASH_LEN_BYTES)
         if anchor.header.timestamp_ms > _now_ms() + MAX_FUTURE_DRIFT_MS:
-            return "anchor_time_too_new"
+            return "anchor_time_too_new", none
         if is_genesis_anchor:
             if next(self.store.items(COLUMN_BODIES), None) is not None:
-                return "genesis_not_first"
+                return "genesis_not_first", none
             if self.config.expected_genesis_hash is None:
-                return "missing_expected_genesis_hash"
+                return "missing_expected_genesis_hash", none
             if anchor.block_hash() != self.config.expected_genesis_hash:
-                return "wrong_genesis"
-            return None
+                return "wrong_genesis", none
+            return None, none
 
         history = self._anchor_history(
             anchor.header.parent_anchor,
             limit=ANCHOR_HISTORY_LOOKBACK,
+            include_pending=allow_pending,
         )
         if history is None:
-            return "missing_anchor_parent"
+            return "missing_anchor_parent", none
         if history and anchor.header.timestamp_ms <= history[-1].timestamp_ms:
-            return "anchor_time_not_increasing"
+            return "anchor_time_not_increasing", none
         anchor_mtp = _anchor_median_time_past(history)
         if anchor_mtp is not None and anchor.header.timestamp_ms <= anchor_mtp:
-            return "anchor_time_too_old"
+            return "anchor_time_too_old", none
         if verify_pow and not self._verify_pow(
             anchor.header.to_pow_header(), next_anchor_target(history)
         ):
-            return "anchor_pow_invalid"
+            return "anchor_pow_invalid", none
 
-        for fruit_hash in anchor.covered_fruit_hashes:
-            if self._load_fruit(fruit_hash) is None:
-                return "missing_covered_fruit"
+        missing = frozenset(
+            fruit_hash
+            for fruit_hash in anchor.covered_fruit_hashes
+            if self._load_fruit(fruit_hash) is None
+        )
+        if missing and not allow_pending:
+            return "missing_covered_fruit", none
+        deferred = set(missing)
+        for held_hash in self._pending_ancestors(anchor.header.parent_anchor):
+            deferred.update(self._pending_anchors[held_hash].missing_fruits)
         for parent_candidate_hash in anchor.parent_candidate_hashes:
+            if parent_candidate_hash in deferred:
+                continue
             if self._load_fruit(parent_candidate_hash) is None:
-                return "missing_parent_candidate"
-        return None
+                return "missing_parent_candidate", none
+        return None, missing
 
     def _validate_fruit_dependencies(self, fruit: Fruit) -> tuple[str | None, tuple[bytes, ...]]:
         if fruit.header.timestamp_ms > _now_ms() + MAX_FUTURE_DRIFT_MS:
@@ -815,16 +1028,25 @@ class TensorPowNode:
         except (TypeError, ValueError, RuntimeError):
             return False
 
-    def _anchor_position(self, anchor: Anchor) -> tuple[int | None, bytes | None, int | None]:
+    def _anchor_position(
+        self,
+        anchor: Anchor,
+        *,
+        include_pending: bool = False,
+    ) -> tuple[int | None, bytes | None, int | None]:
         is_genesis_anchor = anchor.genesis_commitment != bytes(HASH_LEN_BYTES)
         if is_genesis_anchor:
             return 0, ANCHOR_INITIAL_TARGET_LE, 0
         parent_meta = self._anchor_meta(anchor.header.parent_anchor)
+        if parent_meta is None and include_pending:
+            held_parent = self._pending_anchors.get(anchor.header.parent_anchor)
+            parent_meta = None if held_parent is None else held_parent.meta
         if parent_meta is None:
             return None, None, None
         history = self._anchor_history(
             anchor.header.parent_anchor,
             limit=ANCHOR_HISTORY_LOOKBACK,
+            include_pending=include_pending,
         )
         if history is None:
             return None, None, None
@@ -835,10 +1057,17 @@ class TensorPowNode:
         tip_hash: bytes,
         *,
         limit: int | None = None,
+        include_pending: bool = False,
     ) -> tuple[AnchorRecord, ...] | None:
+        """Return up to ``limit`` anchor records ending at ``tip_hash``, oldest first.
+
+        With ``include_pending`` the walk may pass through held (pending) anchors,
+        whose metadata was derived when their PoW was verified.
+        """
+
         if tip_hash == GENESIS_PARENT_HASH:
             return None
-        chain: list[tuple[bytes, Anchor]] = []
+        chain: list[tuple[bytes, Anchor, _AnchorMeta | None]] = []
         seen: set[bytes] = set()
         current_hash = tip_hash
         while current_hash != GENESIS_PARENT_HASH:
@@ -846,16 +1075,21 @@ class TensorPowNode:
                 return None
             seen.add(current_hash)
             anchor = self._load_anchor(current_hash)
+            held_meta: _AnchorMeta | None = None
+            if anchor is None and include_pending:
+                held = self._pending_anchors.get(current_hash)
+                if held is not None:
+                    anchor, held_meta = held.anchor, held.meta
             if anchor is None:
                 return None
-            chain.append((current_hash, anchor))
+            chain.append((current_hash, anchor, held_meta))
             if limit is not None and len(chain) >= limit:
                 break
             current_hash = anchor.header.parent_anchor
 
         history: list[AnchorRecord] = []
-        for anchor_hash, anchor in reversed(chain):
-            meta = self._anchor_meta(anchor_hash)
+        for anchor_hash, anchor, held_meta in reversed(chain):
+            meta = held_meta if held_meta is not None else self._anchor_meta(anchor_hash)
             if meta is None:
                 return None
             try:
@@ -1691,6 +1925,7 @@ class TensorPowNode:
             self.store.write_batch(StorageBatch(puts=tuple(puts), deletes=tuple(deletes)))
             self._invalidate_fruit_dag_cache()
             self._branch_state_cache.clear()
+            self._clear_pending_anchors()
             self._ensure_kind_index()
             self.shard_tree = self.store.get_shard_tree() or ShardTree()
             self.utxo_set = UTXOSet(self.store.utxos())
@@ -2242,6 +2477,9 @@ __all__ = [
     "DEFAULT_P2P_TCP_PORT",
     "DEFAULT_RPC_HOST",
     "DEFAULT_RPC_PORT",
+    "MAX_PENDING_ANCHORS",
+    "MAX_PENDING_ANCHOR_BYTES",
+    "REASON_ANCHOR_PENDING_FULL",
     "AnchorTemplate",
     "IncompatibleDataDirError",
     "NodeResult",

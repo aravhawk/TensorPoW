@@ -147,9 +147,17 @@ def test_anchor_dependencies_are_required(tmp_path: Path) -> None:
     assert node.process_anchor(anchor).reason == "missing_anchor_parent"
     assert node.process_anchor(genesis)
     assert node.process_anchor(genesis).reason == "genesis_not_first"
-    assert node.process_anchor(anchor).reason == "missing_covered_fruit"
+    held = node.process_anchor(anchor)
+    assert not held.accepted
+    assert held.pending
+    assert held.reason == "missing_covered_fruit"
+    assert node.get_block(anchor.block_hash()) is None
+    assert node.process_anchor(anchor).reason == "duplicate_pending_anchor"
+    # The covered fruit's arrival connects the held anchor without redelivery.
     assert node.process_fruit(fruit)
-    assert node.process_anchor(anchor)
+    assert node.get_block(anchor.block_hash()) == anchor.serialize()
+    assert node._pending_anchors == {}
+    assert node.process_anchor(anchor).reason == "duplicate_anchor"
     node.close()
 
 
@@ -929,7 +937,11 @@ def test_anchor_timestamp_rejects_median_time_past_regression(
     )
     dummy_fruit = _fruit((_coinbase_tx(31).to_bytes(),), latest_anchor=history[-1].anchor_hash)
 
-    monkeypatch.setattr(node, "_anchor_history", lambda _tip_hash, *, limit=None: history)
+    monkeypatch.setattr(
+        node,
+        "_anchor_history",
+        lambda _tip_hash, *, limit=None, include_pending=False: history,
+    )
     monkeypatch.setattr(node, "_load_fruit", lambda _fruit_hash: dummy_fruit)
 
     assert node._validate_anchor_dependencies(anchor) == "anchor_time_too_old"

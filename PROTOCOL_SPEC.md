@@ -423,6 +423,19 @@ Fruits that are known to a node but are neither covered by the anchor chain nor
 ancestors of covered fruits MUST NOT affect the list. Two nodes that can both
 validate an anchor therefore always agree on its candidate list.
 
+An anchor that names covered fruits a node has not stored yet is not invalid; it
+cannot be validated yet. A node SHOULD hold such an anchor (and a child of a held
+anchor) once its PoW and every check that does not need the missing fruits pass,
+and connect it when the fruits arrive, so its chain choice does not depend on
+whether a covered fruit arrived before or after the anchor covering it. Anchors
+failing any other check are rejected, not held. The reference node holds at most
+`MAX_PENDING_ANCHORS = 16` anchors totalling at most
+`MAX_PENDING_ANCHOR_BYTES = 4 * MAX_ANCHOR_BODY_BYTES`; when full it evicts the held
+anchor with the lowest cumulative work (earliest held first among equal work, never
+the new anchor's held ancestors) together with its held descendants, or refuses the
+new anchor if it has less work than every evictable one. This is relay policy and
+does not change anchor validity.
+
 The fee-floor set root is the ordered Merkle root of canonical fee-floor entries
 using `DOMAIN_FEE_FLOOR`. The shard tree root is
 `BLAKE3(DOMAIN_SHARD_TREE || shard_tree_bytes)`.
