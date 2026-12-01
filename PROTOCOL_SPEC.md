@@ -12,10 +12,14 @@ field explicitly says otherwise.
 
 ### Consensus changelog
 
-Pre-launch rules revision 2 (security review of 2026-11-17). No network has
-launched, so this is a clean break, not a hardfork. Nodes record the revision in
-their data dir (`CONSENSUS_RULES_VERSION = 2`) and refuse a data dir written under
-other rules. Operators must move such data dirs aside and resync.
+Pre-launch rules revision 3 (security review of 2026-11-17 and its follow-ups). No
+network has launched, so this is a clean break, not a hardfork. Nodes record the
+revision in their data dir (`CONSENSUS_RULES_VERSION = 3`) and refuse a data dir
+written under other rules, including any data dir stamped with revision 2 by an
+earlier pre-release build (those builds could stamp revision 2 over leftover state
+and predate the anchor body bound below). A refused data dir keeps its old stamp.
+Operators must move such data dirs aside and resync. Only an empty, unversioned
+data dir is stamped with the current revision.
 
 - Anchor parent candidates are derived from the anchor chain's covered past only
   (section 4, Anchor Body).

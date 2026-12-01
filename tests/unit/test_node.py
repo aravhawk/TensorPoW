@@ -1844,3 +1844,59 @@ def test_unversioned_store_with_leftover_state_but_no_bodies_is_refused(
         assert reopened.get(COLUMN_DAG, node_module.CONSENSUS_RULES_VERSION_KEY) is None
     finally:
         reopened.close()
+
+
+@pytest.mark.parametrize("leftover", ["utxo", "none"])
+def test_store_stamped_with_previous_rules_version_is_refused_and_left_unstamped(
+    tmp_path: Path,
+    leftover: str,
+) -> None:
+    """Rules 3: a dir an earlier head stamped as rules 2 must not be loaded.
+
+    The previous head of this branch stamped rules 2 even over leftover UTXOs, and rules 2
+    also predates the anchor body size bound, so a rules-2 stamp says nothing about the
+    data. Such dirs, empty or not, are refused and keep their rules-2 stamp.
+    """
+
+    from tensorpow.storage import COLUMN_DAG, RocksDBStore
+
+    assert node_module.CONSENSUS_RULES_VERSION == 3
+    previous = (2).to_bytes(8, "little")
+    store = RocksDBStore(tmp_path / leftover / "rocksdb")
+    store.put(COLUMN_DAG, node_module.CONSENSUS_RULES_VERSION_KEY, previous)
+    if leftover == "utxo":
+        # Leftover UTXOs with no bodies, exactly what the old stamping path accepted.
+        store.put_utxo(
+            UTXO(
+                outpoint=Outpoint(bytes.fromhex("46" * 32), 0),
+                amount_matoms=7_000,
+                template_id=TEMPLATE_PKH,
+                owner_pubkey_hash=bytes(32),
+                payload=bytes(32),
+            )
+        )
+    store.close()
+
+    for _attempt in range(2):
+        with pytest.raises(node_module.IncompatibleDataDirError, match="rules 2"):
+            _node(tmp_path / leftover)
+
+    reopened = RocksDBStore(tmp_path / leftover / "rocksdb")
+    try:
+        assert reopened.get(COLUMN_DAG, node_module.CONSENSUS_RULES_VERSION_KEY) == previous
+        assert len(tuple(reopened.utxos())) == (1 if leftover == "utxo" else 0)
+    finally:
+        reopened.close()
+
+
+def test_fresh_store_is_stamped_with_current_rules_version(tmp_path: Path) -> None:
+    from tensorpow.storage import COLUMN_DAG, RocksDBStore
+
+    _node(tmp_path / "fresh").close()
+    store = RocksDBStore(tmp_path / "fresh" / "rocksdb")
+    try:
+        stamp = store.get(COLUMN_DAG, node_module.CONSENSUS_RULES_VERSION_KEY)
+        assert stamp == (3).to_bytes(8, "little")
+    finally:
+        store.close()
+    _node(tmp_path / "fresh").close()

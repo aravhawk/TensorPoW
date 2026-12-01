@@ -109,7 +109,7 @@ KIND_INDEX_MARKER_KEY: Final[bytes] = b"meta:kind-index-v1"
 BRANCH_STATE_CACHE_SIZE: Final[int] = 8
 # Pre-launch consensus rules revision (see PROTOCOL_SPEC.md "Consensus changelog").
 # A data dir written under different rules is refused instead of being reinterpreted.
-CONSENSUS_RULES_VERSION: Final[int] = 2
+CONSENSUS_RULES_VERSION: Final[int] = 3
 CONSENSUS_RULES_VERSION_KEY: Final[bytes] = b"meta:consensus-rules-version"
 # Pending-anchor buffer (node policy, not consensus). An anchor whose PoW and every
 # check that does not need its covered fruits pass, but which names covered fruits not
@@ -2367,6 +2367,10 @@ def _require_consensus_rules_version(store: RocksDBStore) -> None:
     empty except the storage-format marker that ``RocksDBStore`` itself writes. Any
     leftover bodies, headers, UTXOs, shard tree, fee floors, mempool rows or DAG
     metadata were written under other rules and must not be loaded.
+
+    A store stamped with any other revision is refused whatever it holds, and is left
+    with its old stamp. In particular rules-2 stamps are not trusted: earlier builds
+    stamped rules 2 over leftover state and before the anchor body size bound existed.
     """
 
     stored = store.get(COLUMN_DAG, CONSENSUS_RULES_VERSION_KEY)
