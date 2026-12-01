@@ -4,11 +4,18 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
+import tensorpow.consensus.rewards as rewards_module
+import tensorpow.consensus.shard_policy as shard_policy_module
+from tensorpow.consensus.rewards import fruit_coinbase_outpoint_tx_id
 from tensorpow.mempool import MAX_FRUIT_PAYLOAD_BYTES, ROOT_SHARD_ID, Mempool
 from tensorpow.node import TensorPowConfig, TensorPowNode
 from tensorpow.pow.challenge import GENESIS_PARENT_HASH
-from tensorpow.state.utxo import UTXOSet
+from tensorpow.state.utxo import TEMPLATE_PKH, Outpoint, UTXOSet
+from tensorpow.tx.transaction import Output, Transaction
 from tests.adversarial._helpers import (
+    OWNER_PUBKEY_HASH,
     anchor,
     coinbase_tx,
     fruit,
@@ -48,7 +55,14 @@ def test_zero_fee_spam_stays_out_after_empty_fruit_flooding() -> None:
     assert mempool.fee_floor(ROOT_SHARD_ID) == floor_after_empty_fruits
 
 
-def test_node_rejects_zero_fee_spam_fruit_after_fee_floor_anchor(tmp_path: Path) -> None:
+def test_node_rejects_zero_fee_spam_fruit_after_fee_floor_anchor(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Floors are recomputed by consensus (M-2); pin the rule so the anchor can commit a
+    # high floor, and mature coinbases immediately so the spam can spend a real output.
+    monkeypatch.setattr(shard_policy_module, "next_fee_floor", lambda _previous, _window: 10_000)
+    monkeypatch.setattr(rewards_module, "COINBASE_MATURITY_ANCHORS", 0)
     genesis = genesis_anchor()
     node = TensorPowNode(
         TensorPowConfig(
@@ -58,8 +72,11 @@ def test_node_rejects_zero_fee_spam_fruit_after_fee_floor_anchor(tmp_path: Path)
         pow_verifier=trusted_adversarial_pow_verifier,
     )
     try:
+        funding_coinbase = Transaction.coinbase(
+            (Output(amount_matoms=1_000, template_id=TEMPLATE_PKH, payload=OWNER_PUBKEY_HASH),)
+        )
         floor_seed = fruit(
-            (coinbase_tx(51).to_bytes(),),
+            (funding_coinbase.to_bytes(),),
             nonce=51,
             timestamp_ms=2,
             parent_selected=GENESIS_PARENT_HASH,
@@ -72,7 +89,16 @@ def test_node_rejects_zero_fee_spam_fruit_after_fee_floor_anchor(tmp_path: Path)
             timestamp_ms=3,
             nonce=52,
         )
-        funded = utxo(52_000, amount=1_000)
+
+        assert node.process_anchor(genesis)
+        assert node.process_fruit(floor_seed)
+        assert node.process_anchor(high_floor_anchor)
+        # Spends are validated against the fruit's named latest anchor, so fund the spam
+        # from a real output of that branch rather than injecting one into the node.
+        funded = node.utxo_set.get(
+            Outpoint(fruit_coinbase_outpoint_tx_id(floor_seed.block_hash()), 0)
+        )
+        assert funded is not None
         zero_fee = signed_tx(funded, fee=0)
         spam_fruit = fruit(
             (coinbase_tx(53).to_bytes(), zero_fee.to_bytes()),
@@ -81,12 +107,6 @@ def test_node_rejects_zero_fee_spam_fruit_after_fee_floor_anchor(tmp_path: Path)
             parent_selected=floor_seed.block_hash(),
             latest_anchor=high_floor_anchor.block_hash(),
         )
-
-        assert node.process_anchor(genesis)
-        assert node.process_fruit(floor_seed)
-        assert node.process_anchor(high_floor_anchor)
-        node.store.put_utxo(funded)
-        node.utxo_set.add(funded)
         assert node.process_fruit(spam_fruit).reason == "below_fee_floor"
         assert node.get_block(spam_fruit.block_hash()) is None
     finally:

@@ -3,15 +3,26 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 import tomllib
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from threading import RLock
-from typing import Final
+from typing import Final, Protocol
 
-from tensorpow.chain.blocks import PARENT_CANDIDATE_MAX_COUNT, Anchor, BlockDecodeError, Fruit
+from tensorpow.chain.blocks import (
+    MAX_ANCHOR_BODY_BYTES,
+    PARENT_CANDIDATE_MAX_COUNT,
+    Anchor,
+    BlockDecodeError,
+    FeeFloorEntry,
+    Fruit,
+    anchor_body_size_bytes,
+    fruit_payload_size_bytes,
+)
 from tensorpow.chain.headers import HeaderDecodeError
 from tensorpow.consensus.anchor_daa import (
     ANCHOR_INITIAL_TARGET_LE,
@@ -28,12 +39,19 @@ from tensorpow.consensus.finality import (
 )
 from tensorpow.consensus.ghostdag import DYNAMIC_K_MIN, BlockDAG
 from tensorpow.consensus.rewards import (
+    anchor_reward_outpoint_tx_id,
     coinbase_maturity_height,
+    fruit_coinbase_outpoint_tx_id,
     fruit_subsidy_assignments,
     interval_subsidy_matoms,
     reward_pools,
 )
-from tensorpow.crypto.hash import HASH_LEN_BYTES, hash_bytes
+from tensorpow.consensus.shard_policy import (
+    CoveredFruitStats,
+    ShardPolicyState,
+    next_shard_policy_state,
+)
+from tensorpow.crypto.hash import HASH_LEN_BYTES
 from tensorpow.genesis import GENESIS_CHAIN_ID_MAINNET, GENESIS_CHAIN_ID_TESTNET
 from tensorpow.mempool import (
     BYTES_PER_KB,
@@ -42,7 +60,8 @@ from tensorpow.mempool import (
     ShardTree,
     burned_fee_matoms,
 )
-from tensorpow.net import LibP2PNode, NodeIdentity
+from tensorpow.net import MSG_TYPE_ANCHOR, MSG_TYPE_FRUIT, MSG_TYPE_TX, LibP2PNode, NodeIdentity
+from tensorpow.node.admission import REASON_POW_VERIFIER_BUSY, AdmissionConfig, PeerAdmission
 from tensorpow.pow.challenge import GENESIS_PARENT_HASH, PowHeader
 from tensorpow.pow.kernel import FRUIT_TARGET_LE, Backend
 from tensorpow.pow.verify import verify_pow
@@ -56,6 +75,7 @@ from tensorpow.storage import (
     COLUMN_SHARD_TREE,
     COLUMN_UTXO,
     STORAGE_COLUMNS,
+    STORAGE_META_KEY,
     BatchDelete,
     BatchPut,
     RocksDBStore,
@@ -82,8 +102,27 @@ FRUIT_META_BYTES: Final[int] = U64_BYTES * 2
 MAX_FUTURE_DRIFT_MS: Final[int] = 120_000
 MEDIAN_TIME_PAST_WINDOW: Final[int] = 11
 ANCHOR_HISTORY_LOOKBACK: Final[int] = max(WTEMA_WINDOW_ANCHORS + 1, MEDIAN_TIME_PAST_WINDOW)
-ANCHOR_REWARD_PREFIX: Final[bytes] = b"anchorreward:"
 ANCHOR_META_PREFIX: Final[bytes] = b"anchormeta:"
+FRUIT_KIND_PREFIX: Final[bytes] = b"kind:fruit:"
+ANCHOR_KIND_PREFIX: Final[bytes] = b"kind:anchor:"
+KIND_INDEX_MARKER_KEY: Final[bytes] = b"meta:kind-index-v1"
+BRANCH_STATE_CACHE_SIZE: Final[int] = 8
+# Pre-launch consensus rules revision (see PROTOCOL_SPEC.md "Consensus changelog").
+# A data dir written under different rules is refused instead of being reinterpreted.
+CONSENSUS_RULES_VERSION: Final[int] = 3
+CONSENSUS_RULES_VERSION_KEY: Final[bytes] = b"meta:consensus-rules-version"
+# Pending-anchor buffer (node policy, not consensus). An anchor whose PoW and every
+# check that does not need its covered fruits pass, but which names covered fruits not
+# stored yet (directly, or through a held parent anchor), is held in memory and retried
+# as those fruits arrive, so honest nodes converge whatever order fruits and anchors
+# arrive in. The buffer holds at most MAX_PENDING_ANCHORS anchors totalling at most
+# MAX_PENDING_ANCHOR_BYTES serialized bytes. When a new anchor does not fit, held anchors
+# are evicted lowest cumulative work first, earliest-held first among equal work (never
+# the new anchor's own held ancestors), together with their held descendants; the new
+# anchor is refused instead if it has less work than every evictable entry.
+MAX_PENDING_ANCHORS: Final[int] = 16
+MAX_PENDING_ANCHOR_BYTES: Final[int] = 4 * MAX_ANCHOR_BODY_BYTES
+REASON_ANCHOR_PENDING_FULL: Final[str] = "anchor_pending_buffer_full"
 U256_BYTES: Final[int] = 32
 ANCHOR_META_BYTES: Final[int] = U64_BYTES + HASH_LEN_BYTES + U256_BYTES
 
@@ -104,14 +143,87 @@ class _AnchorMeta:
 
 
 @dataclass(slots=True)
+class _PendingAnchor:
+    """A PoW-verified anchor waiting for covered fruits (or a held parent anchor)."""
+
+    anchor: Anchor
+    meta: _AnchorMeta
+    body_bytes: int
+    sequence: int
+    missing_fruits: set[bytes]
+    # True once the fruit-independent parent-state checks (``utxo_state_root``, anchor
+    # reward pool, already-claimed coinbases) passed against the connected parent.
+    # False only while the parent itself is held.
+    parent_state_checked: bool
+
+
+@dataclass(slots=True)
 class _AnchorBranchState:
     height: int
-    shard_tree: ShardTree
-    fee_floors: dict[int, int]
+    policy: ShardPolicyState
     utxo_set: UTXOSet
     minted_supply: int
     claimed_fruits: dict[bytes, int]
     confirmed_tx_ids: set[bytes]
+    covered_closure: set[bytes]
+    frontier: set[bytes]
+
+    @property
+    def shard_tree(self) -> ShardTree:
+        return self.policy.tree
+
+    def copy(self) -> _AnchorBranchState:
+        return _AnchorBranchState(
+            height=self.height,
+            policy=self.policy.copy(),
+            utxo_set=self.utxo_set.copy(),
+            minted_supply=self.minted_supply,
+            claimed_fruits=dict(self.claimed_fruits),
+            confirmed_tx_ids=set(self.confirmed_tx_ids),
+            covered_closure=set(self.covered_closure),
+            frontier=set(self.frontier),
+        )
+
+    @property
+    def fee_floors(self) -> dict[int, int]:
+        return self.policy.fee_floors
+
+
+@dataclass(frozen=True, slots=True)
+class _CoveredApplyResult:
+    error: str | None
+    effective_tips: dict[bytes, int]
+    confirmed_tx_ids: tuple[bytes, ...]
+    stats: tuple[CoveredFruitStats, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _AnchorTransition:
+    error: str | None
+    candidate_update: _ParentCandidateUpdate | None = None
+    staged: UTXOSet | None = None
+    applied: _CoveredApplyResult | None = None
+    policy: ShardPolicyState | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AnchorTemplate:
+    """Branch-derived anchor body fields a miner must commit for a covered fruit set."""
+
+    parent_anchor: bytes
+    height: int
+    covered_fruit_hashes: tuple[bytes, ...]
+    parent_candidate_hashes: tuple[bytes, ...]
+    shard_tree_bytes: bytes
+    fee_floor_entries: tuple[FeeFloorEntry, ...]
+    utxo_state_root: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class _ParentCandidateUpdate:
+    closure_additions: frozenset[bytes]
+    frontier: frozenset[bytes]
+    candidates: tuple[bytes, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -222,6 +334,7 @@ class NodeResult:
     accepted: bool
     reason: str | None = None
     object_hash: bytes | None = None
+    pending: bool = False
 
     @classmethod
     def ok(cls, object_hash: bytes | None = None) -> NodeResult:
@@ -230,6 +343,12 @@ class NodeResult:
     @classmethod
     def reject(cls, reason: str) -> NodeResult:
         return cls(accepted=False, reason=reason)
+
+    @classmethod
+    def held(cls, reason: str, object_hash: bytes) -> NodeResult:
+        """Not accepted yet: held until its missing dependencies arrive."""
+
+        return cls(accepted=False, reason=reason, object_hash=object_hash, pending=True)
 
     def __bool__(self) -> bool:
         return self.accepted
@@ -244,19 +363,32 @@ class TensorPowNode:
         *,
         pow_backend: Backend = "auto",
         pow_verifier: PowVerifier | None = None,
+        admission: AdmissionConfig | None = None,
     ) -> None:
         if not isinstance(config, TensorPowConfig):
             raise TypeError("config must be TensorPowConfig")
         self.config = config
         self._pow_backend = pow_backend
         self._pow_verifier = _default_pow_verifier if pow_verifier is None else pow_verifier
+        self.admission = PeerAdmission(admission)
         self._state_lock = RLock()
         self.store = RocksDBStore(config.data_dir / "rocksdb")
+        try:
+            _require_consensus_rules_version(self.store)
+        except Exception:
+            self.store.close()
+            raise
         self.shard_tree = self.store.get_shard_tree() or ShardTree()
         self.utxo_set = UTXOSet(self.store.utxos())
         self.mempool = self._rebuild_mempool(self.store.mempool_txs())
         self.network_node: LibP2PNode | None = None
         self._fruit_dag_cache: BlockDAG | None = None
+        self._branch_state_cache: OrderedDict[bytes, _AnchorBranchState] = OrderedDict()
+        self._pending_anchors: dict[bytes, _PendingAnchor] = {}
+        self._pending_by_fruit: dict[bytes, set[bytes]] = {}
+        self._pending_anchor_bytes = 0
+        self._pending_sequence = 0
+        self._ensure_kind_index()
         self._running = False
         self._stop_event = asyncio.Event()
 
@@ -280,6 +412,9 @@ class TensorPowNode:
             self.network_node = LibP2PNode(
                 identity=identity,
                 listen_addrs=(f"/ip4/{self.config.listen_host}/tcp/{self.config.p2p_tcp_port}",),
+                chain_id=self.config.chain_id or GENESIS_CHAIN_ID_MAINNET,
+                payload_validator=self.gossip_precheck,
+                admission=self.admission,
             )
             await self.network_node.start()
         self._running = True
@@ -306,6 +441,29 @@ class TensorPowNode:
 
         self.store.close()
 
+    def gossip_precheck(self, peer_id: str, message_type: int, payload: bytes) -> bool:
+        """Cheap, lock-free gossip validator: banned peers and undecodable payloads fail.
+
+        Full validation (including PoW, rate-limited per peer) happens when the payload
+        is processed; this only stops obviously invalid messages from being forwarded.
+        """
+
+        if self.admission.is_banned(peer_id):
+            return False
+        decoders: dict[int, Callable[[bytes], object]] = {
+            MSG_TYPE_FRUIT: Fruit.deserialize,
+            MSG_TYPE_ANCHOR: Anchor.deserialize,
+            MSG_TYPE_TX: Transaction.from_bytes,
+        }
+        decoder = decoders.get(message_type)
+        if decoder is None:
+            return True
+        try:
+            decoder(payload)
+        except (TypeError, ValueError, BlockDecodeError, HeaderDecodeError, TxDecodeError):
+            return False
+        return True
+
     def process_raw_tx(self, data: bytes) -> tuple[NodeResult, MempoolAddResult | None]:
         """Validate, admit, and persist one inbound transaction."""
 
@@ -316,56 +474,92 @@ class TensorPowNode:
                 return NodeResult.reject("malformed_tx"), None
             if not tx.inputs:
                 return NodeResult.reject("coinbase_not_relayable"), None
-            staged_mempool = self._rebuild_mempool(self.mempool_transactions())
-            add_result = staged_mempool.add_tx(tx, utxo_view=self.utxo_set)
+            add_result = self.mempool.add_tx(
+                tx,
+                utxo_view=self.utxo_set,
+                current_time_ms=_now_ms(),
+                current_height=self._mempool_lock_height(),
+            )
             if not add_result.accepted:
                 return NodeResult.reject(add_result.reason or "mempool_rejected"), add_result
-            self.store.put_mempool_tx(tx)
-            self.mempool = staged_mempool
+            try:
+                self.store.put_mempool_tx(tx)
+            except BaseException:
+                self.mempool.remove(tx.tx_id())
+                raise
             return NodeResult.ok(tx.tx_id()), add_result
 
-    def process_fruit_bytes(self, data: bytes) -> NodeResult:
+    def process_fruit_bytes(self, data: bytes, *, peer_id: str | None = None) -> NodeResult:
         """Decode, validate, apply, and persist one fruit."""
 
+        banned = self.admission.check_peer(peer_id)
+        if banned is not None:
+            return NodeResult.reject(banned)
         try:
             fruit = Fruit.deserialize(data)
         except (TypeError, ValueError, BlockDecodeError, HeaderDecodeError):
+            self.admission.strike(peer_id)
             return NodeResult.reject("malformed_fruit")
-        return self.process_fruit(fruit)
+        return self.process_fruit(fruit, peer_id=peer_id)
 
-    def process_fruit(self, fruit: Fruit) -> NodeResult:
-        """Apply one validated fruit body to local state."""
+    def process_fruit(self, fruit: Fruit, *, peer_id: str | None = None) -> NodeResult:
+        """Apply one validated fruit body to local state.
+
+        Cheap structural and dependency checks run under the state lock; the PoW
+        verification runs outside it, charged to ``peer_id`` and capped node-wide, so
+        junk proofs cannot stall unrelated processing. State is re-validated under the
+        lock before anything is applied.
+
+        Fruit validity is a function of the fruit and the committed data it names only
+        (its parents and the branch ending at its ``latest_anchor``), never of this
+        node's active tip or of which other fruits and anchors arrived first. Two honest
+        nodes that hold the fruit's dependencies therefore always agree on it, whatever
+        order they received blocks in. Spends are validated against the post-state of
+        the named latest anchor; the anchor that eventually covers the fruit re-applies
+        them against its own branch.
+        """
+
+        if not isinstance(fruit, Fruit):
+            raise TypeError("fruit must be Fruit")
+        banned = self.admission.check_peer(peer_id)
+        if banned is not None:
+            return NodeResult.reject(banned)
+        fruit_hash = fruit.block_hash()
+        with self._state_lock:
+            precheck_error, _txs, parent_candidates = self._fruit_precheck(fruit, fruit_hash)
+        if precheck_error is not None:
+            return NodeResult.reject(precheck_error)
+        pow_error = self._admit_pow(
+            peer_id,
+            fruit.header.to_pow_header(parent_candidates),
+            FRUIT_TARGET_LE,
+            invalid_reason="fruit_pow_invalid",
+        )
+        if pow_error is not None:
+            return NodeResult.reject(pow_error)
 
         with self._state_lock:
-            if not isinstance(fruit, Fruit):
-                raise TypeError("fruit must be Fruit")
-            fruit_hash = fruit.block_hash()
-            if self.store.get_body_bytes(fruit_hash) is not None:
-                return NodeResult.reject("duplicate_fruit")
-            try:
-                txs = tuple(Transaction.from_bytes(raw) for raw in fruit.transactions)
-            except (TypeError, ValueError, TxDecodeError):
-                return NodeResult.reject("malformed_fruit_tx")
-            if not txs or txs[0].inputs:
-                return NodeResult.reject("missing_coinbase")
-            if any(not tx.inputs for tx in txs[1:]):
-                return NodeResult.reject("extra_coinbase")
-            dependency_error, parent_candidates = self._validate_fruit_dependencies(fruit)
-            if dependency_error is not None:
-                return NodeResult.reject(dependency_error)
-            if not self._verify_pow(fruit.header.to_pow_header(parent_candidates), FRUIT_TARGET_LE):
-                return NodeResult.reject("fruit_pow_invalid")
+            precheck_error, txs, _parent_candidates = self._fruit_precheck(fruit, fruit_hash)
+            if precheck_error is not None:
+                return NodeResult.reject(precheck_error)
 
-            current_anchor_height = self._anchor_height()
-            covering_anchor_height = current_anchor_height + 1
-            fee_floor = self._fee_floor_for_shard(fruit.header.shard_id)
-            validation_view = UTXOSet(self.utxo_set.utxos())
+            # Branch state named by the fruit itself (read-only; never the active tip).
+            named_state = self._branch_state_view(fruit.header.latest_anchor)
+            if named_state is None:
+                return NodeResult.reject("missing_latest_anchor")
+            covering_anchor_height = named_state.height + 1
+            fee_floor = named_state.fee_floors.get(fruit.header.shard_id, 0)
+            validation_view = _OverlayUTXOView(named_state.utxo_set)
             tip_sum = 0
             for tx in txs[1:]:
-                result, tip_matoms = _apply_spend_tx(
+                if tx.tx_id() in named_state.confirmed_tx_ids:
+                    # Already applied on the named branch: inert here exactly as it is at
+                    # anchor application (a transaction is applied at most once).
+                    continue
+                result, tip_matoms, _fee_matoms = _apply_spend_tx(
                     validation_view,
                     tx,
-                    shard_tree=self.shard_tree,
+                    shard_tree=named_state.shard_tree,
                     required_shard_id=fruit.header.shard_id,
                     fee_floor_matoms_per_kb=fee_floor,
                     current_time_ms=fruit.header.timestamp_ms,
@@ -375,8 +569,10 @@ class TensorPowNode:
                     return NodeResult.reject(result)
                 tip_sum += tip_matoms
                 for output_index, _output in enumerate(tx.outputs):
-                    utxo = _utxo_from_output(tx, output_index)
-                    validation_view.add(utxo)
+                    try:
+                        validation_view.add(_utxo_from_output(tx, output_index))
+                    except (KeyError, ValueError):
+                        return NodeResult.reject("duplicate_tx_outpoint")
 
             try:
                 coinbase_claim = _tx_output_sum(txs[0])
@@ -384,7 +580,7 @@ class TensorPowNode:
                 return NodeResult.reject("coinbase_too_large")
             pre_anchor_subsidy_limit = interval_subsidy_matoms(
                 covering_anchor_height,
-                self._minted_supply(),
+                named_state.minted_supply,
             )
             if coinbase_claim > pre_anchor_subsidy_limit + tip_sum:
                 return NodeResult.reject("coinbase_too_large")
@@ -404,133 +600,455 @@ class TensorPowNode:
                         _fruit_meta_key(fruit_hash),
                         _encode_fruit_meta(_FruitMeta(coinbase_claim, tip_sum)),
                     ),
+                    BatchPut(COLUMN_DAG, FRUIT_KIND_PREFIX + fruit_hash, b""),
                 ),
                 deletes=state_batch.deletes,
             )
             self.store.write_batch(batch)
-            self._invalidate_fruit_dag_cache()
-            confirmed_tx_ids = {confirmed.tx_id() for confirmed in txs}
-            self.mempool = self._rebuild_mempool(
-                tuple(tx for tx in self.store.mempool_txs() if tx.tx_id() not in confirmed_tx_ids)
-            )
+            self._add_fruit_to_dag_cache(fruit_hash, fruit)
+            for confirmed in txs:
+                self.mempool.remove(confirmed.tx_id())
+            waiting = self._pending_by_fruit.pop(fruit_hash, None)
+            if waiting:
+                for pending_hash in waiting:
+                    entry = self._pending_anchors.get(pending_hash)
+                    if entry is not None:
+                        entry.missing_fruits.discard(fruit_hash)
+                self._retry_pending_anchors()
             return NodeResult.ok(fruit_hash)
 
-    def process_anchor_bytes(self, data: bytes) -> NodeResult:
+    def _fruit_precheck(
+        self,
+        fruit: Fruit,
+        fruit_hash: bytes,
+    ) -> tuple[str | None, tuple[Transaction, ...], tuple[bytes, ...]]:
+        if self.store.get_body_bytes(fruit_hash) is not None:
+            return "duplicate_fruit", (), ()
+        try:
+            txs = tuple(Transaction.from_bytes(raw) for raw in fruit.transactions)
+        except (TypeError, ValueError, TxDecodeError):
+            return "malformed_fruit_tx", (), ()
+        if not txs or txs[0].inputs:
+            return "missing_coinbase", (), ()
+        if any(not tx.inputs for tx in txs[1:]):
+            return "extra_coinbase", (), ()
+        dependency_error, parent_candidates = self._validate_fruit_dependencies(fruit)
+        if dependency_error is not None:
+            return dependency_error, (), ()
+        return None, txs, parent_candidates
+
+    def _admit_pow(
+        self,
+        peer_id: str | None,
+        header: PowHeader,
+        target: bytes,
+        *,
+        invalid_reason: str,
+    ) -> str | None:
+        """Verify PoW outside the state lock under per-peer and node-wide limits."""
+
+        budget_error = self.admission.consume_pow_budget(peer_id)
+        if budget_error is not None:
+            return budget_error
+        with self.admission.pow_slot(blocking=peer_id is None) as acquired:
+            if not acquired:
+                return REASON_POW_VERIFIER_BUSY
+            if self._verify_pow(header, target):
+                return None
+        self.admission.ban(peer_id)
+        return invalid_reason
+
+    def process_anchor_bytes(self, data: bytes, *, peer_id: str | None = None) -> NodeResult:
         """Decode, validate, apply, and persist one anchor."""
 
+        banned = self.admission.check_peer(peer_id)
+        if banned is not None:
+            return NodeResult.reject(banned)
         try:
             anchor = Anchor.deserialize(data)
         except (TypeError, ValueError, BlockDecodeError, HeaderDecodeError):
+            self.admission.strike(peer_id)
             return NodeResult.reject("malformed_anchor")
-        return self.process_anchor(anchor)
+        return self.process_anchor(anchor, peer_id=peer_id)
 
-    def process_anchor(self, anchor: Anchor) -> NodeResult:
-        """Apply one validated anchor body to local state."""
+    def process_anchor(self, anchor: Anchor, *, peer_id: str | None = None) -> NodeResult:
+        """Apply one validated anchor body to local state.
+
+        As for fruits, PoW is verified outside the state lock and charged to ``peer_id``.
+
+        An anchor whose only unmet dependency is covered fruits this node has not stored
+        yet (directly, or through a held parent anchor) is not rejected: once its PoW and
+        every check that does not need those fruits pass (including ``utxo_state_root``,
+        the anchor reward pool and already-claimed fruit coinbases against the parent's
+        post-state whenever the parent is connected), it is held in
+        a bounded pending buffer (see ``MAX_PENDING_ANCHORS``) and the result has
+        ``pending`` set. An anchor that fails those checks never enters the buffer.
+        Each accepted fruit retries the held anchors that were waiting for it, so the
+        state a node reaches does not depend on whether a covered fruit arrived before or
+        after the anchor covering it. Anchors failing any other check are rejected.
+        """
+
+        if not isinstance(anchor, Anchor):
+            raise TypeError("anchor must be Anchor")
+        banned = self.admission.check_peer(peer_id)
+        if banned is not None:
+            return NodeResult.reject(banned)
+        anchor_hash = anchor.block_hash()
+        is_genesis_anchor = anchor.genesis_commitment != bytes(HASH_LEN_BYTES)
+        with self._state_lock:
+            precheck_error, _missing = self._anchor_precheck(anchor, anchor_hash)
+            pow_target = None
+            if precheck_error is None and not is_genesis_anchor:
+                _height, pow_target, _work = self._anchor_position(anchor, include_pending=True)
+                if pow_target is None:
+                    precheck_error = "missing_anchor_parent"
+        if precheck_error is not None:
+            return NodeResult.reject(precheck_error)
+        if pow_target is not None:
+            pow_error = self._admit_pow(
+                peer_id,
+                anchor.header.to_pow_header(),
+                pow_target,
+                invalid_reason="anchor_pow_invalid",
+            )
+            if pow_error is not None:
+                return NodeResult.reject(pow_error)
 
         with self._state_lock:
-            if not isinstance(anchor, Anchor):
-                raise TypeError("anchor must be Anchor")
-            anchor_hash = anchor.block_hash()
-            if self.store.get_body_bytes(anchor_hash) is not None:
-                if anchor.genesis_commitment != bytes(HASH_LEN_BYTES):
-                    return NodeResult.reject("genesis_not_first")
-                return NodeResult.reject("duplicate_anchor")
-            dependency_error = self._validate_anchor_dependencies(anchor)
-            if dependency_error is not None:
-                return NodeResult.reject(dependency_error)
-            try:
-                next_tree = ShardTree.deserialize(anchor.shard_tree_bytes)
-            except (TypeError, ValueError):
-                return NodeResult.reject("bad_shard_tree")
-            if tuple(entry.shard_id for entry in anchor.fee_floor_entries) != tuple(
-                next_tree.leaf_shard_ids
-            ):
-                return NodeResult.reject("bad_fee_floor_entries")
+            result = self._connect_or_hold_anchor(anchor, anchor_hash)
+            if result.accepted:
+                self._retry_pending_anchors()
+            return result
 
-            anchor_height, target, parent_cumulative_work = self._anchor_position(anchor)
-            if anchor_height is None or target is None or parent_cumulative_work is None:
-                return NodeResult.reject("missing_anchor_parent")
-            branch_state = self._rebuild_anchor_branch_state(anchor.header.parent_anchor)
-            if branch_state is None:
-                return NodeResult.reject("missing_anchor_parent")
-            apply_result = self._apply_anchor_to_branch(
+    def _connect_or_hold_anchor(self, anchor: Anchor, anchor_hash: bytes) -> NodeResult:
+        """Apply an anchor whose PoW is verified, or hold it for missing covered fruits.
+
+        Caller holds the state lock. PoW is not re-checked here: the target is a pure
+        function of the (immutable) parent branch, so a held anchor retried later meets
+        the same target it was verified against.
+        """
+
+        precheck_error, missing_fruits = self._anchor_precheck(anchor, anchor_hash)
+        if precheck_error is not None:
+            return NodeResult.reject(precheck_error)
+        try:
+            next_tree = ShardTree.deserialize(anchor.shard_tree_bytes)
+        except (TypeError, ValueError):
+            return NodeResult.reject("bad_shard_tree")
+        if tuple(entry.shard_id for entry in anchor.fee_floor_entries) != tuple(
+            next_tree.leaf_shard_ids
+        ):
+            return NodeResult.reject("bad_fee_floor_entries")
+
+        anchor_height, target, parent_cumulative_work = self._anchor_position(
+            anchor, include_pending=True
+        )
+        if anchor_height is None or target is None or parent_cumulative_work is None:
+            return NodeResult.reject("missing_anchor_parent")
+        anchor_meta = _AnchorMeta(
+            height=anchor_height,
+            target=target,
+            cumulative_work=parent_cumulative_work + anchor_work_weight(target),
+        )
+        parent_held = anchor.header.parent_anchor in self._pending_anchors
+        if missing_fruits or parent_held:
+            # Never hold an anchor that is already provably invalid: with the parent
+            # connected, its post-state is known and the commitments to it can be
+            # checked now, so a bad anchor cannot occupy (or evict from) the buffer.
+            if not parent_held:
+                parent_state_error = self._anchor_parent_state_error(anchor, anchor_meta)
+                if parent_state_error is not None:
+                    return NodeResult.reject(parent_state_error)
+            return self._hold_pending_anchor(
                 anchor,
-                anchor_hash=anchor_hash,
-                anchor_height=anchor_height,
-                anchor_target=target,
-                state=branch_state,
+                anchor_hash,
+                anchor_meta,
+                missing_fruits,
+                parent_state_checked=not parent_held,
             )
-            if apply_result is not None:
-                return NodeResult.reject(apply_result)
 
-            anchor_meta = _AnchorMeta(
-                height=anchor_height,
-                target=target,
-                cumulative_work=parent_cumulative_work + anchor_work_weight(target),
-            )
-            best_tip = self._best_anchor_tip(extra=(anchor_hash, anchor_meta))
-            puts = [
-                BatchPut(COLUMN_HEADERS, anchor_hash, anchor.header.serialize()),
-                BatchPut(COLUMN_BODIES, anchor_hash, anchor.serialize()),
-                BatchPut(
-                    COLUMN_DAG,
-                    _anchor_meta_key(anchor_hash),
-                    _encode_anchor_meta(anchor_meta),
-                ),
+        branch_state = self._rebuild_anchor_branch_state(anchor.header.parent_anchor)
+        if branch_state is None:
+            return NodeResult.reject("missing_anchor_parent")
+        apply_result = self._apply_anchor_to_branch(
+            anchor,
+            anchor_hash=anchor_hash,
+            anchor_height=anchor_height,
+            anchor_target=target,
+            state=branch_state,
+        )
+        if apply_result is not None:
+            return NodeResult.reject(apply_result)
+
+        best_tip = self._best_anchor_tip(extra=(anchor_hash, anchor_meta))
+        puts = [
+            BatchPut(COLUMN_HEADERS, anchor_hash, anchor.header.serialize()),
+            BatchPut(COLUMN_BODIES, anchor_hash, anchor.serialize()),
+            BatchPut(
+                COLUMN_DAG,
+                _anchor_meta_key(anchor_hash),
+                _encode_anchor_meta(anchor_meta),
+            ),
+            BatchPut(COLUMN_DAG, ANCHOR_KIND_PREFIX + anchor_hash, b""),
+        ]
+        deletes: list[BatchDelete] = []
+        if best_tip == anchor_hash:
+            active_batch = self._active_chain_batch(anchor_hash, branch_state)
+            puts.extend(active_batch.puts)
+            deletes.extend(active_batch.deletes)
+
+        self.store.write_batch(StorageBatch(puts=tuple(puts), deletes=tuple(deletes)))
+        self._cache_branch_state(anchor_hash, branch_state)
+        if best_tip == anchor_hash:
+            self.shard_tree = branch_state.shard_tree
+            self.utxo_set = branch_state.utxo_set
+            self.mempool = self._rebuild_mempool(self.store.mempool_txs())
+        return NodeResult.ok(anchor_hash)
+
+    def _hold_pending_anchor(
+        self,
+        anchor: Anchor,
+        anchor_hash: bytes,
+        meta: _AnchorMeta,
+        missing_fruits: frozenset[bytes],
+        *,
+        parent_state_checked: bool,
+    ) -> NodeResult:
+        """Hold a PoW-verified anchor in the bounded pending buffer, evicting if full.
+
+        Callers have already run every check that does not need the missing covered
+        fruits (including the parent-state checks when the parent is connected).
+        """
+
+        body_bytes = anchor.body_size_bytes()
+        self._pending_sequence += 1
+        entry = _PendingAnchor(
+            anchor=anchor,
+            meta=meta,
+            body_bytes=body_bytes,
+            sequence=self._pending_sequence,
+            missing_fruits=set(missing_fruits),
+            parent_state_checked=parent_state_checked,
+        )
+        protected = self._pending_ancestors(anchor.header.parent_anchor)
+        while (
+            len(self._pending_anchors) + 1 > MAX_PENDING_ANCHORS
+            or self._pending_anchor_bytes + body_bytes > MAX_PENDING_ANCHOR_BYTES
+        ):
+            victims = [
+                (held.meta.cumulative_work, held.sequence, held_hash)
+                for held_hash, held in self._pending_anchors.items()
+                if held_hash not in protected
             ]
-            deletes: list[BatchDelete] = []
-            if best_tip == anchor_hash:
-                active_batch = self._active_chain_batch(anchor_hash, branch_state)
-                puts.extend(active_batch.puts)
-                deletes.extend(active_batch.deletes)
+            if not victims:
+                return NodeResult.reject(REASON_ANCHOR_PENDING_FULL)
+            victim_work, _victim_sequence, victim_hash = min(victims)
+            if meta.cumulative_work < victim_work:
+                return NodeResult.reject(REASON_ANCHOR_PENDING_FULL)
+            self._drop_pending_anchor(victim_hash)
 
-            self.store.write_batch(StorageBatch(puts=tuple(puts), deletes=tuple(deletes)))
-            if best_tip == anchor_hash:
-                self.shard_tree = branch_state.shard_tree
-                self.utxo_set = branch_state.utxo_set
-                self.mempool = self._rebuild_mempool(self.store.mempool_txs())
-            return NodeResult.ok(anchor_hash)
+        self._pending_anchors[anchor_hash] = entry
+        self._pending_anchor_bytes += body_bytes
+        for fruit_hash in entry.missing_fruits:
+            self._pending_by_fruit.setdefault(fruit_hash, set()).add(anchor_hash)
+        return NodeResult.held("missing_covered_fruit", anchor_hash)
 
-    def _validate_anchor_dependencies(self, anchor: Anchor) -> str | None:
+    def _anchor_parent_state_error(self, anchor: Anchor, meta: _AnchorMeta) -> str | None:
+        """Run every check against the connected parent's post-state that needs no fruit.
+
+        ``utxo_state_root`` commits to the parent's UTXO set; the anchor reward pool and
+        the already-claimed fruit coinbases depend only on the parent's minted supply and
+        claimed set plus this anchor's height, target and covered-fruit IDs. None of them
+        depend on the covered fruit bodies, so they are checked before those arrive.
+        Caller holds the state lock and has checked that the parent anchor is connected.
+        """
+
+        parent_state = self._branch_state_view(anchor.header.parent_anchor)
+        if parent_state is None:
+            return "missing_anchor_parent"
+        if anchor.header.utxo_state_root != parent_state.utxo_set.merkle_root():
+            return "bad_utxo_state_root"
+        return _anchor_reward_claim_error(
+            anchor,
+            anchor_height=meta.height,
+            anchor_target=meta.target,
+            minted_supply=parent_state.minted_supply,
+            claimed_fruits=parent_state.claimed_fruits,
+        )
+
+    def _pending_ancestors(self, anchor_hash: bytes) -> set[bytes]:
+        ancestors: set[bytes] = set()
+        current = anchor_hash
+        while current in self._pending_anchors and current not in ancestors:
+            ancestors.add(current)
+            current = self._pending_anchors[current].anchor.header.parent_anchor
+        return ancestors
+
+    def _remove_pending_entry(self, anchor_hash: bytes) -> _PendingAnchor | None:
+        entry = self._pending_anchors.pop(anchor_hash, None)
+        if entry is None:
+            return None
+        self._pending_anchor_bytes -= entry.body_bytes
+        for fruit_hash in entry.missing_fruits:
+            waiting = self._pending_by_fruit.get(fruit_hash)
+            if waiting is not None:
+                waiting.discard(anchor_hash)
+                if not waiting:
+                    del self._pending_by_fruit[fruit_hash]
+        return entry
+
+    def _drop_pending_anchor(self, anchor_hash: bytes) -> None:
+        """Remove a held anchor and every held anchor that descends from it."""
+
+        doomed = [anchor_hash]
+        while doomed:
+            current = doomed.pop()
+            self._remove_pending_entry(current)
+            doomed.extend(
+                held_hash
+                for held_hash, held in self._pending_anchors.items()
+                if held.anchor.header.parent_anchor == current
+            )
+
+    def _clear_pending_anchors(self) -> None:
+        self._pending_anchors.clear()
+        self._pending_by_fruit.clear()
+        self._pending_anchor_bytes = 0
+
+    def _retry_pending_anchors(self) -> None:
+        """Connect held anchors whose covered fruits and parent anchor are now stored.
+
+        Caller holds the state lock. Ready anchors are retried earliest-held first; a
+        connected anchor may make its held children ready. A held anchor that fails
+        full validation is dropped along with its held descendants.
+
+        A held anchor whose parent was itself held when it arrived gets its
+        parent-state checks as soon as that parent connects, even if it still waits for
+        its own covered fruits, and is dropped (with its held descendants) if they fail.
+        """
+
+        while True:
+            unchecked = next(
+                (
+                    held_hash
+                    for held_hash, held in self._pending_anchors.items()
+                    if not held.parent_state_checked
+                    and held.anchor.header.parent_anchor not in self._pending_anchors
+                ),
+                None,
+            )
+            if unchecked is not None:
+                held_entry = self._pending_anchors[unchecked]
+                if self._anchor_parent_state_error(held_entry.anchor, held_entry.meta) is None:
+                    held_entry.parent_state_checked = True
+                else:
+                    self._drop_pending_anchor(unchecked)
+                continue
+            ready = next(
+                (
+                    held_hash
+                    for held_hash, held in self._pending_anchors.items()
+                    if not held.missing_fruits
+                    and held.anchor.header.parent_anchor not in self._pending_anchors
+                ),
+                None,
+            )
+            if ready is None:
+                return
+            entry = self._remove_pending_entry(ready)
+            assert entry is not None
+            result = self._connect_or_hold_anchor(entry.anchor, ready)
+            if not result.accepted and not result.pending:
+                self._drop_pending_anchor(ready)
+
+    def _anchor_precheck(
+        self,
+        anchor: Anchor,
+        anchor_hash: bytes,
+    ) -> tuple[str | None, frozenset[bytes]]:
+        """Cheap admission checks; returns (error, covered fruits not stored yet)."""
+
+        if self.store.get_body_bytes(anchor_hash) is not None:
+            if anchor.genesis_commitment != bytes(HASH_LEN_BYTES):
+                return "genesis_not_first", frozenset()
+            return "duplicate_anchor", frozenset()
+        if anchor_hash in self._pending_anchors:
+            return "duplicate_pending_anchor", frozenset()
+        return self._check_anchor_dependencies(anchor, verify_pow=False, allow_pending=True)
+
+    def _validate_anchor_dependencies(
+        self,
+        anchor: Anchor,
+        *,
+        verify_pow: bool = True,
+    ) -> str | None:
+        error, missing = self._check_anchor_dependencies(
+            anchor, verify_pow=verify_pow, allow_pending=False
+        )
+        if error is None and missing:
+            return "missing_covered_fruit"
+        return error
+
+    def _check_anchor_dependencies(
+        self,
+        anchor: Anchor,
+        *,
+        verify_pow: bool,
+        allow_pending: bool,
+    ) -> tuple[str | None, frozenset[bytes]]:
+        """Check what can be checked from stored (and, if allowed, held) data.
+
+        Returns (error, covered fruits not stored yet). With ``allow_pending`` the
+        parent anchor may be a held anchor, and a parent candidate may be missing only
+        if it is itself a missing covered fruit of this anchor or of a held ancestor.
+        """
+
+        none: frozenset[bytes] = frozenset()
         is_genesis_anchor = anchor.genesis_commitment != bytes(HASH_LEN_BYTES)
         if anchor.header.timestamp_ms > _now_ms() + MAX_FUTURE_DRIFT_MS:
-            return "anchor_time_too_new"
+            return "anchor_time_too_new", none
         if is_genesis_anchor:
             if next(self.store.items(COLUMN_BODIES), None) is not None:
-                return "genesis_not_first"
+                return "genesis_not_first", none
             if self.config.expected_genesis_hash is None:
-                return "missing_expected_genesis_hash"
+                return "missing_expected_genesis_hash", none
             if anchor.block_hash() != self.config.expected_genesis_hash:
-                return "wrong_genesis"
-            return None
+                return "wrong_genesis", none
+            return None, none
 
         history = self._anchor_history(
             anchor.header.parent_anchor,
             limit=ANCHOR_HISTORY_LOOKBACK,
+            include_pending=allow_pending,
         )
         if history is None:
-            return "missing_anchor_parent"
+            return "missing_anchor_parent", none
         if history and anchor.header.timestamp_ms <= history[-1].timestamp_ms:
-            return "anchor_time_not_increasing"
+            return "anchor_time_not_increasing", none
         anchor_mtp = _anchor_median_time_past(history)
         if anchor_mtp is not None and anchor.header.timestamp_ms <= anchor_mtp:
-            return "anchor_time_too_old"
-        target = next_anchor_target(history)
-        if not self._verify_pow(anchor.header.to_pow_header(), target):
-            return "anchor_pow_invalid"
+            return "anchor_time_too_old", none
+        if verify_pow and not self._verify_pow(
+            anchor.header.to_pow_header(), next_anchor_target(history)
+        ):
+            return "anchor_pow_invalid", none
 
-        for fruit_hash in anchor.covered_fruit_hashes:
-            if self._load_fruit(fruit_hash) is None:
-                return "missing_covered_fruit"
+        missing = frozenset(
+            fruit_hash
+            for fruit_hash in anchor.covered_fruit_hashes
+            if self._load_fruit(fruit_hash) is None
+        )
+        if missing and not allow_pending:
+            return "missing_covered_fruit", none
+        deferred = set(missing)
+        for held_hash in self._pending_ancestors(anchor.header.parent_anchor):
+            deferred.update(self._pending_anchors[held_hash].missing_fruits)
         for parent_candidate_hash in anchor.parent_candidate_hashes:
+            if parent_candidate_hash in deferred:
+                continue
             if self._load_fruit(parent_candidate_hash) is None:
-                return "missing_parent_candidate"
-        canonical_candidates = self._canonical_parent_candidates()
-        if canonical_candidates is None:
-            return "bad_parent_candidate_order"
-        if anchor.parent_candidate_hashes != canonical_candidates:
-            return "bad_parent_candidate_order"
-        return None
+                return "missing_parent_candidate", none
+        return None, missing
 
     def _validate_fruit_dependencies(self, fruit: Fruit) -> tuple[str | None, tuple[bytes, ...]]:
         if fruit.header.timestamp_ms > _now_ms() + MAX_FUTURE_DRIFT_MS:
@@ -547,7 +1065,11 @@ class TensorPowNode:
 
         selected_parent = fruit.header.parent_selected
         if selected_parent == GENESIS_PARENT_HASH:
-            if self._has_stored_fruits():
+            # A first (root) fruit is valid only while the named anchor branch has covered
+            # no fruit yet, i.e. commits an empty candidate list. This depends on committed
+            # data only, so competing first fruits are judged identically by every node in
+            # any receipt order; GHOSTDAG and the anchor chain then choose between them.
+            if parent_candidates:
                 return "genesis_fruit_parent_not_first", ()
         elif self._load_fruit(selected_parent) is None:
             return "missing_fruit_parent", ()
@@ -577,16 +1099,25 @@ class TensorPowNode:
         except (TypeError, ValueError, RuntimeError):
             return False
 
-    def _anchor_position(self, anchor: Anchor) -> tuple[int | None, bytes | None, int | None]:
+    def _anchor_position(
+        self,
+        anchor: Anchor,
+        *,
+        include_pending: bool = False,
+    ) -> tuple[int | None, bytes | None, int | None]:
         is_genesis_anchor = anchor.genesis_commitment != bytes(HASH_LEN_BYTES)
         if is_genesis_anchor:
             return 0, ANCHOR_INITIAL_TARGET_LE, 0
         parent_meta = self._anchor_meta(anchor.header.parent_anchor)
+        if parent_meta is None and include_pending:
+            held_parent = self._pending_anchors.get(anchor.header.parent_anchor)
+            parent_meta = None if held_parent is None else held_parent.meta
         if parent_meta is None:
             return None, None, None
         history = self._anchor_history(
             anchor.header.parent_anchor,
             limit=ANCHOR_HISTORY_LOOKBACK,
+            include_pending=include_pending,
         )
         if history is None:
             return None, None, None
@@ -597,10 +1128,17 @@ class TensorPowNode:
         tip_hash: bytes,
         *,
         limit: int | None = None,
+        include_pending: bool = False,
     ) -> tuple[AnchorRecord, ...] | None:
+        """Return up to ``limit`` anchor records ending at ``tip_hash``, oldest first.
+
+        With ``include_pending`` the walk may pass through held (pending) anchors,
+        whose metadata was derived when their PoW was verified.
+        """
+
         if tip_hash == GENESIS_PARENT_HASH:
             return None
-        chain: list[tuple[bytes, Anchor]] = []
+        chain: list[tuple[bytes, Anchor, _AnchorMeta | None]] = []
         seen: set[bytes] = set()
         current_hash = tip_hash
         while current_hash != GENESIS_PARENT_HASH:
@@ -608,16 +1146,21 @@ class TensorPowNode:
                 return None
             seen.add(current_hash)
             anchor = self._load_anchor(current_hash)
+            held_meta: _AnchorMeta | None = None
+            if anchor is None and include_pending:
+                held = self._pending_anchors.get(current_hash)
+                if held is not None:
+                    anchor, held_meta = held.anchor, held.meta
             if anchor is None:
                 return None
-            chain.append((current_hash, anchor))
+            chain.append((current_hash, anchor, held_meta))
             if limit is not None and len(chain) >= limit:
                 break
             current_hash = anchor.header.parent_anchor
 
         history: list[AnchorRecord] = []
-        for anchor_hash, anchor in reversed(chain):
-            meta = self._anchor_meta(anchor_hash)
+        for anchor_hash, anchor, held_meta in reversed(chain):
+            meta = held_meta if held_meta is not None else self._anchor_meta(anchor_hash)
             if meta is None:
                 return None
             try:
@@ -651,14 +1194,33 @@ class TensorPowNode:
         return tuple(reversed(chain))
 
     def _rebuild_anchor_branch_state(self, tip_hash: bytes) -> _AnchorBranchState | None:
-        chain_hashes = self._anchor_chain_hashes(tip_hash)
-        if chain_hashes is None:
-            return None
-        state = _empty_anchor_branch_state()
-        for anchor_hash in chain_hashes:
-            anchor = self._load_anchor(anchor_hash)
+        """Return a private copy of the post-state of ``tip_hash``.
+
+        Walks back only to the nearest cached ancestor state (normally the parent is
+        cached), so extending the active chain does not replay it from genesis.
+        """
+
+        pending: list[tuple[bytes, Anchor]] = []
+        seen: set[bytes] = set()
+        base: _AnchorBranchState | None = None
+        current_hash = tip_hash
+        while current_hash != GENESIS_PARENT_HASH:
+            cached = self._branch_state_cache.get(current_hash)
+            if cached is not None:
+                self._branch_state_cache.move_to_end(current_hash)
+                base = cached.copy()
+                break
+            if current_hash in seen:
+                return None
+            seen.add(current_hash)
+            anchor = self._load_anchor(current_hash)
             if anchor is None:
                 return None
+            pending.append((current_hash, anchor))
+            current_hash = anchor.header.parent_anchor
+
+        state = _empty_anchor_branch_state() if base is None else base
+        for anchor_hash, anchor in reversed(pending):
             meta = self._anchor_meta(anchor_hash)
             if meta is None:
                 return None
@@ -671,7 +1233,28 @@ class TensorPowNode:
             )
             if apply_result is not None:
                 return None
+        if pending:
+            self._cache_branch_state(tip_hash, state)
         return state
+
+    def _branch_state_view(self, tip_hash: bytes) -> _AnchorBranchState | None:
+        """Return the post-state of ``tip_hash`` for read-only use.
+
+        Unlike ``_rebuild_anchor_branch_state`` this does not copy a cached state, so
+        callers MUST NOT mutate the result (wrap its UTXO set in ``_OverlayUTXOView``).
+        """
+
+        cached = self._branch_state_cache.get(tip_hash)
+        if cached is not None:
+            self._branch_state_cache.move_to_end(tip_hash)
+            return cached
+        return self._rebuild_anchor_branch_state(tip_hash)
+
+    def _cache_branch_state(self, anchor_hash: bytes, state: _AnchorBranchState) -> None:
+        self._branch_state_cache[anchor_hash] = state.copy()
+        self._branch_state_cache.move_to_end(anchor_hash)
+        while len(self._branch_state_cache) > BRANCH_STATE_CACHE_SIZE:
+            self._branch_state_cache.popitem(last=False)
 
     def _apply_anchor_to_branch(
         self,
@@ -682,33 +1265,43 @@ class TensorPowNode:
         anchor_target: bytes,
         state: _AnchorBranchState,
     ) -> str | None:
-        try:
-            next_tree = ShardTree.deserialize(anchor.shard_tree_bytes)
-        except (TypeError, ValueError):
+        if anchor.genesis_commitment != bytes(HASH_LEN_BYTES):
+            # Genesis contents are fixed by Anchor validation (root tree, zero floor).
+            state.height = anchor_height
+            state.policy = ShardPolicyState.genesis(
+                ShardTree.deserialize(anchor.shard_tree_bytes),
+                {entry.shard_id: entry.floor_matoms_per_kb for entry in anchor.fee_floor_entries},
+            )
+            return None
+
+        transition = self._derive_anchor_transition(
+            state,
+            anchor.covered_fruit_hashes,
+            anchor_height=anchor_height,
+        )
+        if transition.error is not None:
+            return transition.error
+        candidate_update = transition.candidate_update
+        staged = transition.staged
+        applied = transition.applied
+        policy = transition.policy
+        if candidate_update is None or staged is None or applied is None or policy is None:
+            return "bad_anchor_transition"
+        if anchor.parent_candidate_hashes != candidate_update.candidates:
+            return "bad_parent_candidate_order"
+        if anchor.header.utxo_state_root != state.utxo_set.merkle_root():
+            return "bad_utxo_state_root"
+        if anchor.shard_tree_bytes != policy.tree.serialize():
             return "bad_shard_tree"
-        if tuple(entry.shard_id for entry in anchor.fee_floor_entries) != tuple(
-            next_tree.leaf_shard_ids
-        ):
+        if anchor.fee_floor_entries != _fee_floor_entries(policy):
             return "bad_fee_floor_entries"
 
-        staged = UTXOSet(state.utxo_set.utxos())
-        apply_result, _spent_outpoints, _created_utxos, effective_tips, confirmed_tx_ids = (
-            self._apply_anchor_fruits(
-                anchor,
-                staged=staged,
-                shard_tree=state.shard_tree,
-                fee_floors=state.fee_floors,
-                validation_anchor_height=anchor_height,
-            )
-        )
-        if apply_result is not None:
-            return apply_result
         claim_result, reward_utxos, minted_increment, claimed_fruits = self._claim_anchor_rewards(
             anchor,
             anchor_hash=anchor_hash,
             anchor_height=anchor_height,
             anchor_target=anchor_target,
-            effective_tips=effective_tips,
+            effective_tips=applied.effective_tips,
             staged=staged,
             minted_supply=state.minted_supply,
             claimed_fruits=state.claimed_fruits,
@@ -719,16 +1312,41 @@ class TensorPowNode:
             staged.add(utxo)
 
         state.height = anchor_height
-        state.shard_tree = next_tree
-        state.fee_floors = {
-            entry.shard_id: entry.floor_matoms_per_kb for entry in anchor.fee_floor_entries
-        }
+        state.policy = policy
         state.utxo_set = staged
         state.minted_supply += minted_increment
         for fruit_hash in claimed_fruits:
             state.claimed_fruits[fruit_hash] = anchor_height
-        state.confirmed_tx_ids.update(confirmed_tx_ids)
+        state.confirmed_tx_ids.update(applied.confirmed_tx_ids)
+        state.covered_closure.update(candidate_update.closure_additions)
+        state.frontier = set(candidate_update.frontier)
         return None
+
+    def _derive_anchor_transition(
+        self,
+        state: _AnchorBranchState,
+        covered_fruit_hashes: tuple[bytes, ...],
+        *,
+        anchor_height: int,
+    ) -> _AnchorTransition:
+        """Apply covered fruits to a staged copy of ``state`` and derive commitments."""
+
+        candidate_update = self._parent_candidate_update(state, covered_fruit_hashes)
+        if candidate_update is None:
+            return _AnchorTransition("bad_parent_candidate_order")
+        staged = UTXOSet(state.utxo_set.utxos())
+        applied = self._apply_anchor_fruits(
+            covered_fruit_hashes,
+            staged=staged,
+            shard_tree=state.shard_tree,
+            fee_floors=state.fee_floors,
+            validation_anchor_height=anchor_height,
+            confirmed_tx_ids=state.confirmed_tx_ids,
+        )
+        if applied.error is not None:
+            return _AnchorTransition(applied.error)
+        policy = next_shard_policy_state(state.policy, applied.stats)
+        return _AnchorTransition(None, candidate_update, staged, applied, policy)
 
     def _active_chain_batch(self, tip_hash: bytes, state: _AnchorBranchState) -> StorageBatch:
         utxo_by_key = {utxo.outpoint_key(): utxo.to_bytes() for utxo in state.utxo_set.utxos()}
@@ -741,13 +1359,11 @@ class TensorPowNode:
             for fruit_hash, height in sorted(state.claimed_fruits.items())
         }
 
-        existing_utxo_keys = {key for key, _value in self.store.items(COLUMN_UTXO)}
+        existing_utxos = dict(self.store.items(COLUMN_UTXO))
         existing_fee_floor_keys = {key for key, _value in self.store.items(COLUMN_FEE_FLOORS)}
-        existing_claim_keys = {
-            key
-            for key, _value in self.store.items(COLUMN_DAG)
-            if key.startswith(FRUIT_COINBASE_CLAIMED_PREFIX)
-        }
+        existing_claims = dict(
+            self.store.items_with_prefix(COLUMN_DAG, FRUIT_COINBASE_CLAIMED_PREFIX)
+        )
 
         puts = [
             BatchPut(COLUMN_DAG, ANCHOR_HEIGHT_KEY, _u64(state.height)),
@@ -755,14 +1371,22 @@ class TensorPowNode:
             BatchPut(COLUMN_DAG, MINTED_SUPPLY_KEY, _u64(state.minted_supply)),
             BatchPut(COLUMN_SHARD_TREE, b"current", state.shard_tree.serialize()),
         ]
-        puts.extend(BatchPut(COLUMN_UTXO, key, value) for key, value in utxo_by_key.items())
+        puts.extend(
+            BatchPut(COLUMN_UTXO, key, value)
+            for key, value in utxo_by_key.items()
+            if existing_utxos.get(key) != value
+        )
         puts.extend(
             BatchPut(COLUMN_FEE_FLOORS, key, value) for key, value in fee_floor_by_key.items()
         )
-        puts.extend(BatchPut(COLUMN_DAG, key, value) for key, value in claim_by_key.items())
+        puts.extend(
+            BatchPut(COLUMN_DAG, key, value)
+            for key, value in claim_by_key.items()
+            if existing_claims.get(key) != value
+        )
 
         deletes = [
-            BatchDelete(COLUMN_UTXO, key) for key in existing_utxo_keys if key not in utxo_by_key
+            BatchDelete(COLUMN_UTXO, key) for key in existing_utxos if key not in utxo_by_key
         ]
         deletes.extend(
             BatchDelete(COLUMN_FEE_FLOORS, key)
@@ -770,7 +1394,7 @@ class TensorPowNode:
             if key not in fee_floor_by_key
         )
         deletes.extend(
-            BatchDelete(COLUMN_DAG, key) for key in existing_claim_keys if key not in claim_by_key
+            BatchDelete(COLUMN_DAG, key) for key in existing_claims if key not in claim_by_key
         )
         deletes.extend(BatchDelete(COLUMN_MEMPOOL, tx_id) for tx_id in state.confirmed_tx_ids)
         return StorageBatch(puts=tuple(puts), deletes=tuple(deletes))
@@ -780,9 +1404,7 @@ class TensorPowNode:
         best_meta: _AnchorMeta | None = None
         extra_hash = None if extra is None else extra[0]
         extra_meta = None if extra is None else extra[1]
-        for block_hash, _body in self.store.items(COLUMN_BODIES):
-            if self._load_anchor(block_hash) is None:
-                continue
+        for block_hash in self._stored_anchor_hashes():
             meta = extra_meta if block_hash == extra_hash else self._anchor_meta(block_hash)
             if meta is None:
                 continue
@@ -810,14 +1432,40 @@ class TensorPowNode:
             current_hash = fruit.header.parent_selected
         return tuple(timestamps)
 
-    def _has_stored_fruits(self) -> bool:
-        for block_hash, _body in self.store.items(COLUMN_BODIES):
-            if self._load_fruit(block_hash) is not None:
-                return True
-        return False
+    def _has_kind(self, prefix: bytes, block_hash: bytes) -> bool:
+        """Return whether ``block_hash`` is tagged as this kind in the explicit index.
+
+        Bodies of both kinds share COLUMN_BODIES; the index written in the same atomic
+        batch as the body is the authority on which decoder applies (no trial parsing).
+        """
+
+        if not isinstance(block_hash, bytes) or len(block_hash) != HASH_LEN_BYTES:
+            return False
+        return self.store.get(COLUMN_DAG, prefix + block_hash) is not None
+
+    def _stored_anchor_hashes(self) -> tuple[bytes, ...]:
+        return tuple(
+            key[len(ANCHOR_KIND_PREFIX) :]
+            for key, _value in self.store.items_with_prefix(COLUMN_DAG, ANCHOR_KIND_PREFIX)
+        )
+
+    def _ensure_kind_index(self) -> None:
+        """Build the fruit/anchor kind index once for stores written before it existed."""
+
+        if self.store.get(COLUMN_DAG, KIND_INDEX_MARKER_KEY) is not None:
+            return
+        puts = [BatchPut(COLUMN_DAG, KIND_INDEX_MARKER_KEY, b"\x01")]
+        for block_hash, body in self.store.items(COLUMN_BODIES):
+            if _decode_fruit_body(body) is not None:
+                puts.append(BatchPut(COLUMN_DAG, FRUIT_KIND_PREFIX + block_hash, b""))
+            elif _decode_anchor_body(body) is not None:
+                puts.append(BatchPut(COLUMN_DAG, ANCHOR_KIND_PREFIX + block_hash, b""))
+        self.store.write_batch(StorageBatch(puts=tuple(puts), deletes=()))
 
     def _load_anchor(self, block_hash: bytes) -> Anchor | None:
         if block_hash == GENESIS_PARENT_HASH:
+            return None
+        if not self._has_kind(ANCHOR_KIND_PREFIX, block_hash):
             return None
         try:
             body = self.store.get_body_bytes(block_hash)
@@ -833,6 +1481,8 @@ class TensorPowNode:
     def _load_fruit(self, block_hash: bytes) -> Fruit | None:
         if block_hash == GENESIS_PARENT_HASH:
             return None
+        if not self._has_kind(FRUIT_KIND_PREFIX, block_hash):
+            return None
         try:
             body = self.store.get_body_bytes(block_hash)
         except (TypeError, ValueError):
@@ -846,35 +1496,39 @@ class TensorPowNode:
 
     def _apply_anchor_fruits(
         self,
-        anchor: Anchor,
+        covered_fruit_hashes: tuple[bytes, ...],
         *,
         staged: UTXOSet,
         shard_tree: ShardTree,
         fee_floors: Mapping[int, int],
         validation_anchor_height: int,
-    ) -> tuple[
-        str | None, tuple[Outpoint, ...], tuple[UTXO, ...], dict[bytes, int], tuple[bytes, ...]
-    ]:
-        ordered_fruit_hashes = self._canonical_covered_fruit_order(anchor)
+        confirmed_tx_ids: set[bytes],
+    ) -> _CoveredApplyResult:
+        ordered_fruit_hashes = self._canonical_covered_fruit_order(covered_fruit_hashes)
         if ordered_fruit_hashes is None:
-            return "bad_covered_fruit_order", (), (), {}, ()
+            return _CoveredApplyResult("bad_covered_fruit_order", {}, (), ())
 
         spent_outpoints: set[Outpoint] = set()
-        created_utxos: list[UTXO] = []
         effective_tips: dict[bytes, int] = {}
         covered_tx_ids: set[bytes] = set()
         skipped_tx_ids: set[bytes] = set()
+        stats: list[CoveredFruitStats] = []
         for fruit_hash in ordered_fruit_hashes:
             fruit = self._load_fruit(fruit_hash)
             if fruit is None:
-                return "missing_covered_fruit", (), (), {}, ()
+                return _CoveredApplyResult("missing_covered_fruit", {}, (), ())
             fee_floor = fee_floors.get(fruit.header.shard_id, 0)
             try:
                 txs = tuple(Transaction.from_bytes(raw) for raw in fruit.transactions)
             except (TypeError, ValueError, TxDecodeError):
-                return "malformed_fruit_tx", (), (), {}, ()
+                return _CoveredApplyResult("malformed_fruit_tx", {}, (), ())
+            fruit_fees = 0
             for tx in txs[1:]:
                 tx_id = tx.tx_id()
+                if tx_id in confirmed_tx_ids or tx_id in covered_tx_ids:
+                    # A transaction is applied at most once per branch. Concurrent fruits may
+                    # legitimately carry the same mempool transaction; later copies are inert.
+                    continue
                 covered_tx_ids.add(tx_id)
                 if any(
                     input_.previous_outpoint in spent_outpoints
@@ -883,7 +1537,7 @@ class TensorPowNode:
                 ):
                     skipped_tx_ids.add(tx_id)
                     continue
-                result, tip_matoms = _apply_spend_tx(
+                result, tip_matoms, fee_matoms = _apply_spend_tx(
                     staged,
                     tx,
                     shard_tree=shard_tree,
@@ -893,32 +1547,40 @@ class TensorPowNode:
                     current_height=validation_anchor_height,
                 )
                 if result is not None:
-                    return result, (), (), {}, ()
+                    return _CoveredApplyResult(result, {}, (), ())
                 for input_ in tx.inputs:
                     spent_outpoints.add(input_.previous_outpoint)
                 for output_index, _output in enumerate(tx.outputs):
                     try:
-                        utxo = _utxo_from_output(tx, output_index)
-                        staged.add(utxo)
+                        staged.add(_utxo_from_output(tx, output_index))
                     except (KeyError, ValueError):
-                        return "duplicate_tx_outpoint", (), (), {}, ()
-                    created_utxos.append(utxo)
+                        return _CoveredApplyResult("duplicate_tx_outpoint", {}, (), ())
                 effective_tips[fruit_hash] = effective_tips.get(fruit_hash, 0) + tip_matoms
+                fruit_fees += fee_matoms
+            stats.append(
+                CoveredFruitStats(
+                    shard_id=fruit.header.shard_id,
+                    payload_bytes=fruit_payload_size_bytes(fruit.transactions),
+                    fees_matoms=fruit_fees,
+                )
+            )
 
-        return (
+        return _CoveredApplyResult(
             None,
-            tuple(sorted(spent_outpoints, key=lambda outpoint: outpoint.to_bytes())),
-            tuple(created_utxos),
             effective_tips,
             tuple(sorted(covered_tx_ids)),
+            tuple(stats),
         )
 
-    def _canonical_covered_fruit_order(self, anchor: Anchor) -> tuple[bytes, ...] | None:
+    def _canonical_covered_fruit_order(
+        self,
+        covered_fruit_hashes: tuple[bytes, ...],
+    ) -> tuple[bytes, ...] | None:
         dag = self._fruit_dag()
         if dag is None:
             return None
         metadata = dag.ghostdag_metadata(self._ghostdag_k())
-        covered = set(anchor.covered_fruit_hashes)
+        covered = set(covered_fruit_hashes)
         if not covered.issubset(metadata):
             return None
         return tuple(
@@ -932,31 +1594,104 @@ class TensorPowNode:
             )
         )
 
-    def _canonical_parent_candidates(self) -> tuple[bytes, ...] | None:
+    def _parent_candidate_update(
+        self,
+        state: _AnchorBranchState,
+        covered_fruit_hashes: Iterable[bytes],
+    ) -> _ParentCandidateUpdate | None:
+        """Derive the canonical parent-candidate list from committed branch data only.
+
+        The candidate set is the frontier of the past-closure of every fruit covered by
+        the anchor chain ending at this anchor. It depends only on the covered fruits,
+        their (stored, PoW-checked) ancestry and the parent branch state, so every node
+        that can validate the anchor derives the same list regardless of which other
+        fruits it happens to hold.
+        """
+
         dag = self._fruit_dag()
         if dag is None:
             return None
-        if len(dag) == 0:
-            return ()
-
+        closure = state.covered_closure
+        additions: set[bytes] = set()
+        stack = [fruit_hash for fruit_hash in covered_fruit_hashes if fruit_hash not in closure]
+        while stack:
+            fruit_hash = stack.pop()
+            if fruit_hash in additions or fruit_hash in closure:
+                continue
+            if not dag.has_block(fruit_hash):
+                return None
+            additions.add(fruit_hash)
+            stack.extend(
+                parent
+                for parent in dag.get_block(fruit_hash).parents
+                if parent not in closure and parent not in additions
+            )
         referenced: set[bytes] = set()
-        fruit_hashes = self._stored_fruit_hashes()
-        for fruit_hash in fruit_hashes:
-            fruit = self._load_fruit(fruit_hash)
-            if fruit is None:
-                return None
-            parents = self._fruit_parents_for_dag(fruit)
-            if parents is None:
-                return None
-            referenced.update(parents)
-        frontier = set(fruit_hashes) - referenced
+        for fruit_hash in additions:
+            referenced.update(dag.get_block(fruit_hash).parents)
+        frontier = (state.frontier | additions) - referenced
+        if not frontier:
+            return _ParentCandidateUpdate(frozenset(additions), frozenset(), ())
         metadata = dag.ghostdag_metadata(self._ghostdag_k())
-        return tuple(
+        candidates = tuple(
             sorted(
                 frontier,
                 key=lambda fruit_hash: (-metadata[fruit_hash].blue_score, fruit_hash),
             )[:PARENT_CANDIDATE_MAX_COUNT]
         )
+        return _ParentCandidateUpdate(frozenset(additions), frozenset(frontier), candidates)
+
+    def anchor_template(
+        self,
+        parent_anchor: bytes,
+        covered_fruit_hashes: Iterable[bytes],
+    ) -> AnchorTemplate:
+        """Return the branch-derived body fields for an anchor on ``parent_anchor``.
+
+        Anchor miners use this to fill ``parent_candidate_hashes`` and the shard-tree and
+        fee-floor commitments that consensus recomputes for the covered fruit set. A
+        covered set whose anchor could not fit under ``MAX_ANCHOR_BODY_BYTES`` (the same
+        bound consensus and gossip enforce) is refused; reward outputs must fit in the
+        remaining budget.
+        """
+
+        with self._state_lock:
+            _require_hash("parent_anchor", parent_anchor)
+            covered = tuple(sorted(set(covered_fruit_hashes)))
+            parent_meta = self._anchor_meta(parent_anchor)
+            state = self._rebuild_anchor_branch_state(parent_anchor)
+            if parent_meta is None or state is None:
+                raise ValueError("parent_anchor is unknown or invalid")
+            transition = self._derive_anchor_transition(
+                state,
+                covered,
+                anchor_height=parent_meta.height + 1,
+            )
+            if (
+                transition.error is not None
+                or transition.candidate_update is None
+                or transition.policy is None
+            ):
+                raise ValueError(f"covered fruits cannot be anchored: {transition.error}")
+            shard_tree_bytes = transition.policy.tree.serialize()
+            fee_floor_entries = _fee_floor_entries(transition.policy)
+            body_size = anchor_body_size_bytes(
+                covered_fruit_count=len(covered),
+                parent_candidate_count=len(transition.candidate_update.candidates),
+                shard_tree_len=len(shard_tree_bytes),
+                fee_floor_count=len(fee_floor_entries),
+            )
+            if body_size > MAX_ANCHOR_BODY_BYTES:
+                raise ValueError("covered fruit set exceeds MAX_ANCHOR_BODY_BYTES")
+            return AnchorTemplate(
+                parent_anchor=parent_anchor,
+                height=parent_meta.height + 1,
+                covered_fruit_hashes=covered,
+                parent_candidate_hashes=transition.candidate_update.candidates,
+                shard_tree_bytes=shard_tree_bytes,
+                fee_floor_entries=fee_floor_entries,
+                utxo_state_root=state.utxo_set.merkle_root(),
+            )
 
     def _fruit_dag(self) -> BlockDAG | None:
         if self._fruit_dag_cache is not None:
@@ -1010,15 +1745,27 @@ class TensorPowNode:
     def _invalidate_fruit_dag_cache(self) -> None:
         self._fruit_dag_cache = None
 
+    def _add_fruit_to_dag_cache(self, fruit_hash: bytes, fruit: Fruit) -> None:
+        dag = self._fruit_dag_cache
+        if dag is None:
+            return
+        parents = self._fruit_parents_for_dag(fruit)
+        if parents is None:
+            self._invalidate_fruit_dag_cache()
+            return
+        try:
+            dag.add_fruit(fruit_hash, parents, timestamp_ms=fruit.header.timestamp_ms)
+        except (KeyError, TypeError, ValueError):
+            self._invalidate_fruit_dag_cache()
+
     def _ghostdag_k(self) -> int:
         return DYNAMIC_K_MIN
 
     def _stored_fruit_hashes(self) -> tuple[bytes, ...]:
-        fruit_hashes: list[bytes] = []
-        for block_hash, _body in self.store.items(COLUMN_BODIES):
-            if self._load_fruit(block_hash) is not None:
-                fruit_hashes.append(block_hash)
-        return tuple(sorted(fruit_hashes))
+        return tuple(
+            key[len(FRUIT_KIND_PREFIX) :]
+            for key, _value in self.store.items_with_prefix(COLUMN_DAG, FRUIT_KIND_PREFIX)
+        )
 
     def _best_fruit_tip(self, dag: BlockDAG) -> bytes | None:
         if len(dag) == 0:
@@ -1058,18 +1805,17 @@ class TensorPowNode:
         if not anchor.covered_fruit_hashes:
             return None, (), 0, ()
 
-        interval_subsidy = interval_subsidy_matoms(anchor_height, minted_supply)
-        _fruit_pool, anchor_pool = reward_pools(
-            fruit_count=len(anchor.covered_fruit_hashes),
-            interval_subsidy=interval_subsidy,
+        claim_error = _anchor_reward_claim_error(
+            anchor,
+            anchor_height=anchor_height,
             anchor_target=anchor_target,
+            minted_supply=minted_supply,
+            claimed_fruits=claimed_fruits,
         )
-        try:
-            anchor_reward_claim = _output_sum(anchor.anchor_reward_outputs)
-        except ValueError:
-            return "anchor_reward_too_large", (), 0, ()
-        if anchor_reward_claim > anchor_pool:
-            return "anchor_reward_too_large", (), 0, ()
+        if claim_error is not None:
+            return claim_error, (), 0, ()
+        interval_subsidy = interval_subsidy_matoms(anchor_height, minted_supply)
+        anchor_reward_claim = _output_sum(anchor.anchor_reward_outputs)
         metas: dict[bytes, _FruitMeta] = {}
         coinbases: dict[bytes, Transaction] = {}
         reward_keys: dict[bytes, bytes] = {}
@@ -1099,8 +1845,6 @@ class TensorPowNode:
         newly_claimed: list[bytes] = []
         minted_increment = anchor_reward_claim
         for fruit_hash in anchor.covered_fruit_hashes:
-            if fruit_hash in claimed_fruits:
-                return "fruit_coinbase_already_claimed", (), 0, ()
             meta = metas[fruit_hash]
             realized_tip_matoms = effective_tips.get(fruit_hash, 0)
             allowed_claim = assignments[fruit_hash] + realized_tip_matoms
@@ -1113,6 +1857,7 @@ class TensorPowNode:
                     coinbase,
                     output_index,
                     min_lockheight=maturity_height,
+                    outpoint_tx_id=fruit_coinbase_outpoint_tx_id(fruit_hash),
                 )
                 if utxo.outpoint in seen_reward_outpoints or staged.get(utxo.outpoint) is not None:
                     return "duplicate_coinbase_outpoint", (), 0, ()
@@ -1121,7 +1866,12 @@ class TensorPowNode:
             newly_claimed.append(fruit_hash)
 
         for output_index, output in enumerate(anchor.anchor_reward_outputs):
-            utxo = _utxo_from_anchor_output(anchor_hash, output_index, output)
+            utxo = _utxo_from_anchor_output(
+                anchor_hash,
+                output_index,
+                output,
+                min_lockheight=maturity_height,
+            )
             if utxo.outpoint in seen_reward_outpoints or staged.get(utxo.outpoint) is not None:
                 return "duplicate_anchor_reward_outpoint", (), 0, ()
             seen_reward_outpoints.add(utxo.outpoint)
@@ -1148,13 +1898,23 @@ class TensorPowNode:
             result = mempool.add_tx(
                 tx,
                 utxo_view=self.utxo_set,
-                current_height=self._anchor_height(),
+                current_time_ms=_now_ms(),
+                current_height=self._mempool_lock_height(),
             )
             if not result.accepted:
                 stale_tx_ids.append(tx.tx_id())
         for tx_id in stale_tx_ids:
             self.store.delete(COLUMN_MEMPOOL, tx_id)
         return mempool
+
+    def _mempool_lock_height(self) -> int:
+        """Height a pending tx is validated at: the next anchor that could cover it.
+
+        Matches fruit validation (``covering_anchor_height``), so a matured coinbase or
+        an expired lock is admitted to the mempool exactly when a fruit could include it.
+        """
+
+        return self._anchor_height() + 1
 
     def _stored_fee_floors(self) -> dict[int, int]:
         floors: dict[int, int] = {}
@@ -1163,9 +1923,6 @@ class TensorPowNode:
                 continue
             floors[int.from_bytes(key, "little")] = int.from_bytes(value, "little")
         return floors
-
-    def _fee_floor_for_shard(self, shard_id: int) -> int:
-        return self._stored_fee_floors().get(shard_id, 0)
 
     def _fruit_meta(self, fruit_hash: bytes) -> _FruitMeta | None:
         return _decode_fruit_meta(self.store.get(COLUMN_DAG, _fruit_meta_key(fruit_hash)))
@@ -1211,9 +1968,6 @@ class TensorPowNode:
     def _anchor_height(self) -> int:
         return _decode_u64_or_zero(self.store.get(COLUMN_DAG, ANCHOR_HEIGHT_KEY))
 
-    def _minted_supply(self) -> int:
-        return _decode_u64_or_zero(self.store.get(COLUMN_DAG, MINTED_SUPPLY_KEY))
-
     def sync_from(self, other: TensorPowNode) -> None:
         """Synchronize local storage from another node."""
 
@@ -1238,6 +1992,9 @@ class TensorPowNode:
                 )
             self.store.write_batch(StorageBatch(puts=tuple(puts), deletes=tuple(deletes)))
             self._invalidate_fruit_dag_cache()
+            self._branch_state_cache.clear()
+            self._clear_pending_anchors()
+            self._ensure_kind_index()
             self.shard_tree = self.store.get_shard_tree() or ShardTree()
             self.utxo_set = UTXOSet(self.store.utxos())
             self.mempool = self._rebuild_mempool(self.store.mempool_txs())
@@ -1321,8 +2078,62 @@ def write_default_config(path: str | Path, config: TensorPowConfig | None = None
     return target
 
 
+class _MutableUTXOView(Protocol):
+    def get(self, outpoint: Outpoint) -> UTXO | None: ...
+
+    def add(self, utxo: UTXO) -> None: ...
+
+    def remove(self, outpoint: Outpoint) -> UTXO: ...
+
+
+class _OverlayUTXOView:
+    """Copy-on-write view over a UTXO set for validating one fruit without cloning it."""
+
+    def __init__(self, base: UTXOSet) -> None:
+        self._base = base
+        self._added: dict[Outpoint, UTXO] = {}
+        self._removed: set[Outpoint] = set()
+
+    def get(self, outpoint: Outpoint) -> UTXO | None:
+        added = self._added.get(outpoint)
+        if added is not None:
+            return added
+        if outpoint in self._removed:
+            return None
+        return self._base.get(outpoint)
+
+    def add(self, utxo: UTXO) -> None:
+        if self.get(utxo.outpoint) is not None:
+            raise KeyError("outpoint already exists in UTXO view")
+        self._added[utxo.outpoint] = utxo
+
+    def remove(self, outpoint: Outpoint) -> UTXO:
+        utxo = self.get(outpoint)
+        if utxo is None:
+            raise KeyError("outpoint is not present in UTXO view")
+        if outpoint in self._added:
+            del self._added[outpoint]
+        if self._base.get(outpoint) is not None:
+            self._removed.add(outpoint)
+        return utxo
+
+
+def _decode_fruit_body(body: bytes) -> Fruit | None:
+    try:
+        return Fruit.deserialize(body)
+    except (TypeError, ValueError, BlockDecodeError, HeaderDecodeError):
+        return None
+
+
+def _decode_anchor_body(body: bytes) -> Anchor | None:
+    try:
+        return Anchor.deserialize(body)
+    except (TypeError, ValueError, BlockDecodeError, HeaderDecodeError):
+        return None
+
+
 def _apply_spend_tx(
-    utxo_set: UTXOSet,
+    utxo_set: _MutableUTXOView,
     tx: Transaction,
     *,
     shard_tree: ShardTree,
@@ -1330,9 +2141,9 @@ def _apply_spend_tx(
     fee_floor_matoms_per_kb: int,
     current_time_ms: int,
     current_height: int,
-) -> tuple[str | None, int]:
+) -> tuple[str | None, int, int]:
     if shard_tree.route_tx(tx.tx_id()) != required_shard_id:
-        return "wrong_shard", 0
+        return "wrong_shard", 0, 0
     try:
         check_locks(
             locktime_ms=tx.locktime_ms,
@@ -1341,39 +2152,42 @@ def _apply_spend_tx(
             current_height=current_height,
         )
     except (TypeError, ValueError, ScriptError):
-        return "tx_lock_unmatured", 0
+        return "tx_lock_unmatured", 0, 0
     seen: set[Outpoint] = set()
-    input_sum = 0
-    for input_index, input_ in enumerate(tx.inputs):
+    spent: list[UTXO] = []
+    for input_ in tx.inputs:
         outpoint = input_.previous_outpoint
         if outpoint in seen:
-            return "duplicate_input", 0
+            return "duplicate_input", 0, 0
         seen.add(outpoint)
         utxo = utxo_set.get(outpoint)
         if utxo is None:
-            return "missing_input", 0
+            return "missing_input", 0, 0
+        spent.append(utxo)
+    spent_amounts = tuple(utxo.amount_matoms for utxo in spent)
+    for input_index, (input_, utxo) in enumerate(zip(tx.inputs, spent, strict=True)):
         if not verify_utxo_spend(
             utxo,
             input_.witness,
-            tx.sighash(input_index),
+            tx.sighash(input_index, spent_amounts),
             sig_type=tx.sig_type,
             current_time_ms=current_time_ms,
             current_height=current_height,
         ):
-            return "script_failed", 0
-        input_sum += utxo.amount_matoms
+            return "script_failed", 0, 0
+    input_sum = sum(spent_amounts)
     output_sum = sum(output.amount_matoms for output in tx.outputs)
     if output_sum > input_sum:
-        return "negative_fee", 0
+        return "negative_fee", 0, 0
     fee_matoms = input_sum - output_sum
     tx_size_bytes = len(tx.to_bytes())
     if fee_matoms * BYTES_PER_KB // tx_size_bytes < fee_floor_matoms_per_kb:
-        return "below_fee_floor", 0
+        return "below_fee_floor", 0, 0
     burned = burned_fee_matoms(fee_floor_matoms_per_kb, tx_size_bytes)
     tip_matoms = max(0, fee_matoms - burned)
     for input_ in tx.inputs:
         utxo_set.remove(input_.previous_outpoint)
-    return None, tip_matoms
+    return None, tip_matoms, fee_matoms
 
 
 def _utxo_from_output(
@@ -1381,11 +2195,12 @@ def _utxo_from_output(
     output_index: int,
     *,
     min_lockheight: int = 0,
+    outpoint_tx_id: bytes | None = None,
 ) -> UTXO:
     output = tx.outputs[output_index]
     owner_pubkey_hash = output.payload[:32] if output.template_id == TEMPLATE_PKH else bytes(32)
     return UTXO(
-        outpoint=Outpoint(tx.tx_id(), output_index),
+        outpoint=Outpoint(tx.tx_id() if outpoint_tx_id is None else outpoint_tx_id, output_index),
         amount_matoms=output.amount_matoms,
         template_id=output.template_id,
         owner_pubkey_hash=owner_pubkey_hash,
@@ -1395,21 +2210,60 @@ def _utxo_from_output(
     )
 
 
-def _utxo_from_anchor_output(anchor_hash: bytes, output_index: int, output: Output) -> UTXO:
+def _utxo_from_anchor_output(
+    anchor_hash: bytes,
+    output_index: int,
+    output: Output,
+    *,
+    min_lockheight: int = 0,
+) -> UTXO:
     owner_pubkey_hash = output.payload[:32] if output.template_id == TEMPLATE_PKH else bytes(32)
     return UTXO(
-        outpoint=Outpoint(hash_bytes(ANCHOR_REWARD_PREFIX + anchor_hash), output_index),
+        outpoint=Outpoint(anchor_reward_outpoint_tx_id(anchor_hash), output_index),
         amount_matoms=output.amount_matoms,
         template_id=output.template_id,
         owner_pubkey_hash=owner_pubkey_hash,
         locktime_ms=output.locktime_ms,
-        lockheight=output.lockheight,
+        lockheight=max(output.lockheight, min_lockheight),
         payload=output.payload,
     )
 
 
 def _default_pow_verifier(header: PowHeader, target: bytes, backend: Backend) -> bool:
     return verify_pow(header, target, backend=backend)
+
+
+def _anchor_reward_claim_error(
+    anchor: Anchor,
+    *,
+    anchor_height: int,
+    anchor_target: bytes,
+    minted_supply: int,
+    claimed_fruits: Mapping[bytes, int],
+) -> str | None:
+    """Reward checks that need only the parent post-state, never covered fruit bodies.
+
+    The anchor pool is a function of the parent's minted supply, this anchor's height
+    and target, and the covered-fruit *count*; the claimed set is keyed by covered-fruit
+    ID. Full validation and the pre-hold check both use this one implementation.
+    """
+
+    if not anchor.covered_fruit_hashes:
+        return None
+    _fruit_pool, anchor_pool = reward_pools(
+        fruit_count=len(anchor.covered_fruit_hashes),
+        interval_subsidy=interval_subsidy_matoms(anchor_height, minted_supply),
+        anchor_target=anchor_target,
+    )
+    try:
+        anchor_reward_claim = _output_sum(anchor.anchor_reward_outputs)
+    except ValueError:
+        return "anchor_reward_too_large"
+    if anchor_reward_claim > anchor_pool:
+        return "anchor_reward_too_large"
+    if any(fruit_hash in claimed_fruits for fruit_hash in anchor.covered_fruit_hashes):
+        return "fruit_coinbase_already_claimed"
+    return None
 
 
 def _tx_output_sum(tx: Transaction) -> int:
@@ -1506,15 +2360,20 @@ def _decode_anchor_meta(value: bytes | None) -> _AnchorMeta | None:
     )
 
 
+def _fee_floor_entries(policy: ShardPolicyState) -> tuple[FeeFloorEntry, ...]:
+    return tuple(FeeFloorEntry(shard_id, floor) for shard_id, floor in policy.floor_entries())
+
+
 def _empty_anchor_branch_state() -> _AnchorBranchState:
     return _AnchorBranchState(
         height=0,
-        shard_tree=ShardTree(),
-        fee_floors={},
+        policy=ShardPolicyState.genesis(ShardTree(), {}),
         utxo_set=UTXOSet(),
         minted_supply=0,
         claimed_fruits={},
         confirmed_tx_ids=set(),
+        covered_closure=set(),
+        frontier=set(),
     )
 
 
@@ -1582,12 +2441,60 @@ def _u256(value: int) -> bytes:
 
 
 def _load_or_create_identity(path: Path) -> NodeIdentity:
+    """Load the libp2p private key, creating it 0600 (never world-readable) if absent."""
+
     if path.is_file():
+        if path.stat().st_mode & 0o077:
+            path.chmod(0o600)
         return NodeIdentity(path.read_bytes())
     identity = NodeIdentity.generate()
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(identity.private_key_bytes)
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, "wb") as handle:
+        handle.write(identity.private_key_bytes)
+        handle.flush()
+        os.fsync(handle.fileno())
     return identity
+
+
+class IncompatibleDataDirError(RuntimeError):
+    """Raised when a data dir was written under different consensus rules."""
+
+
+def _require_consensus_rules_version(store: RocksDBStore) -> None:
+    """Stamp a fresh data dir with this rules revision; refuse anything else.
+
+    An unversioned store is "fresh" only if it holds no state at all: every column is
+    empty except the storage-format marker that ``RocksDBStore`` itself writes. Any
+    leftover bodies, headers, UTXOs, shard tree, fee floors, mempool rows or DAG
+    metadata were written under other rules and must not be loaded.
+
+    A store stamped with any other revision is refused whatever it holds, and is left
+    with its old stamp. In particular rules-2 stamps are not trusted: earlier builds
+    stamped rules 2 over leftover state and before the anchor body size bound existed.
+    """
+
+    stored = store.get(COLUMN_DAG, CONSENSUS_RULES_VERSION_KEY)
+    expected = _u64(CONSENSUS_RULES_VERSION)
+    if stored == expected:
+        return
+    if stored is None and _store_is_fresh(store):
+        store.put(COLUMN_DAG, CONSENSUS_RULES_VERSION_KEY, expected)
+        return
+    found = "unversioned" if stored is None else str(_decode_u64_or_zero(stored))
+    raise IncompatibleDataDirError(
+        f"data dir was written under consensus rules {found}, this node implements "
+        f"{CONSENSUS_RULES_VERSION}; move it aside and resync"
+    )
+
+
+def _store_is_fresh(store: RocksDBStore) -> bool:
+    for column in STORAGE_COLUMNS:
+        for key, _value in store.items(column):
+            if column == COLUMN_DAG and key == STORAGE_META_KEY:
+                continue
+            return False
+    return True
 
 
 def _require_table(raw: dict[str, object], name: str) -> dict[str, object]:
@@ -1669,11 +2576,17 @@ def _require_hash(name: str, value: bytes) -> None:
 
 
 __all__ = [
+    "CONSENSUS_RULES_VERSION",
     "DEFAULT_CONFIG_NAME",
     "DEFAULT_DATA_DIR",
     "DEFAULT_P2P_TCP_PORT",
     "DEFAULT_RPC_HOST",
     "DEFAULT_RPC_PORT",
+    "MAX_PENDING_ANCHORS",
+    "MAX_PENDING_ANCHOR_BYTES",
+    "REASON_ANCHOR_PENDING_FULL",
+    "AnchorTemplate",
+    "IncompatibleDataDirError",
     "NodeResult",
     "TensorPowConfig",
     "TensorPowNode",

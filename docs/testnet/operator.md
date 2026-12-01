@@ -25,7 +25,14 @@ The generated TOML enables networking, binds the node to the expected
 `tensorpow-testnet` genesis hash, and records the public P2P multiaddress from
 `--public-host`, not the wildcard listen address.
 RPC should remain loopback-only unless an operator places it behind explicit
-authentication and rate limiting.
+authentication and rate limiting. The RPC server refuses browser requests whose
+`Origin` is not allowlisted (so a web page cannot query or drive a local node),
+refuses `Host` values that are not IP literals, `localhost` or allowlisted
+(DNS rebinding), requires `Content-Type: application/json` for POST, and caps
+connections, WebSocket lifetime and subscriptions per client. Pass `auth_token`
+to `create_http_server` to require `Authorization: Bearer <token>` (WebSocket
+clients may use `?token=`) whenever anything other than the local user can
+reach the port.
 
 ## Testnet Genesis
 
@@ -49,10 +56,17 @@ until external monitoring records the required duration and node count.
 The faucet helper builds ordinary signed transactions from a funded faucet
 wallet. The helper does not mint coins and does not bypass mempool validation:
 
+Secrets are never passed as command-line arguments (they would land in shell
+history and be visible in `ps`). The faucet password is read from the
+environment variable named by `--password-env`
+(default `TENSORPOW_TESTNET_FAUCET_PASSWORD`); `tensorpow-wallet` prompts with
+`getpass` or takes `--password-stdin` / `--password-env NAME`, and only prints a
+seed with `export --show-seed` after confirmation.
+
 ```bash
+read -rs TENSORPOW_TESTNET_FAUCET_PASSWORD && export TENSORPOW_TESTNET_FAUCET_PASSWORD
 /opt/anaconda3/bin/python scripts/testnet_ops.py faucet-tx \
   --wallet ~/tensorpow/data/testnet-faucet.json \
-  --password "$FAUCET_PASSWORD" \
   --utxos ~/tensorpow/data/testnet-faucet-utxos.json \
   --to "$RECIPIENT_TSC_ADDRESS" \
   --amount 100000000 \
@@ -60,6 +74,20 @@ wallet. The helper does not mint coins and does not bypass mempool validation:
 ```
 
 Submit the returned `rawtx` to `sendrawtx` on a synced node.
+
+### Public faucet abuse controls
+
+`testnet_ops.py serve` in faucet mode enforces, by default: a 24 h cooldown per
+recipient address (`--faucet-address-cooldown`), a 1 h cooldown per client IP
+(`--faucet-ip-cooldown`), a global cap of 120 payouts per rolling hour
+(`--faucet-max-per-hour`), a POST token bucket per IP, a 10 s socket read
+timeout and a 32-connection cap. Clients must also solve a hashcash challenge
+(`GET /faucet/challenge`, then POST `{"address", "challenge", "solution"}`)
+whose difficulty is `--faucet-pow-bits` (default 18; 0 disables).
+`testnet_ops.solve_faucet_challenge` is a reference solver. Challenges are
+HMAC-signed, expire after 5 minutes, are bound to the recipient address and
+are single-use. If the faucet runs behind a reverse proxy, enforce per-IP
+limits there too, because the server only sees the proxy address.
 
 ## Minimal Explorer
 

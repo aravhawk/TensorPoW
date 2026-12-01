@@ -54,7 +54,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout authorized PR head
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ inputs.head_repo }}
           ref: ${{ inputs.head_sha }}
@@ -63,14 +63,22 @@ jobs:
           # the GitHub API a write-access approval of this exact head SHA.
           allow-unsafe-pr-checkout: true
       - name: Set up Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           # No dependency cache: PR code runs here and could poison main's cache.
           python-version: "3.12"
       - name: Install system packages
         run: sudo apt-get update && sudo apt-get install -y libgmp-dev
-      - name: Install package
-        run: python -m pip install -e ".[dev]"
+      - name: Set up uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.13.6"
+          enable-cache: false
+      - name: Install locked environment
+        # Install exactly what uv.lock pins (and pip-audit checks), with hashes.
+        run: |
+          uv sync --locked --all-extras --python 3.12
+          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
       - name: Ruff check
         run: ruff check .
       - name: Ruff format
@@ -87,7 +95,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout authorized PR head
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ inputs.head_repo }}
           ref: ${{ inputs.head_sha }}
@@ -96,14 +104,22 @@ jobs:
           # the GitHub API a write-access approval of this exact head SHA.
           allow-unsafe-pr-checkout: true
       - name: Set up Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           # No dependency cache: PR code runs here and could poison main's cache.
           python-version: "3.12"
       - name: Install system packages
         run: sudo apt-get update && sudo apt-get install -y libgmp-dev
-      - name: Install package
-        run: python -m pip install -e ".[dev]"
+      - name: Set up uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.13.6"
+          enable-cache: false
+      - name: Install locked environment
+        # Install exactly what uv.lock pins (and pip-audit checks), with hashes.
+        run: |
+          uv sync --locked --all-extras --python 3.12
+          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
       - name: Run determinism tests
         env:
           TENSORPOW_DETERMINISM_BACKEND: cpu
@@ -116,7 +132,7 @@ jobs:
     runs-on: ubuntu-24.04-arm
     steps:
       - name: Checkout authorized PR head
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ inputs.head_repo }}
           ref: ${{ inputs.head_sha }}
@@ -125,14 +141,22 @@ jobs:
           # the GitHub API a write-access approval of this exact head SHA.
           allow-unsafe-pr-checkout: true
       - name: Set up Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           # No dependency cache: PR code runs here and could poison main's cache.
           python-version: "3.12"
       - name: Install system packages
         run: sudo apt-get update && sudo apt-get install -y libgmp-dev
-      - name: Install package
-        run: python -m pip install -e ".[dev]"
+      - name: Set up uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.13.6"
+          enable-cache: false
+      - name: Install locked environment
+        # Install exactly what uv.lock pins (and pip-audit checks), with hashes.
+        run: |
+          uv sync --locked --all-extras --python 3.12
+          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
       - name: Run determinism tests
         env:
           TENSORPOW_DETERMINISM_BACKEND: cpu
@@ -145,7 +169,7 @@ jobs:
     runs-on: macos-latest
     steps:
       - name: Checkout authorized PR head
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ inputs.head_repo }}
           ref: ${{ inputs.head_sha }}
@@ -154,7 +178,7 @@ jobs:
           # the GitHub API a write-access approval of this exact head SHA.
           allow-unsafe-pr-checkout: true
       - name: Set up Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           # No dependency cache: PR code runs here and could poison main's cache.
           python-version: "3.12"
@@ -164,11 +188,18 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y libgmp-dev
           fi
-      - name: Install package
-        # CI-only cap: torch 2.15 regressed MPS int32 matmul on GitHub's paravirtual
-        # macOS runners, so the deterministic MPS backend reports unavailable there.
-        # Remove this cap once a torch release fixes the regression.
-        run: python -m pip install -e ".[dev]" "torch<2.15"
+      - name: Set up uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.13.6"
+          enable-cache: false
+      - name: Install locked environment
+        # Install exactly what uv.lock pins (and pip-audit checks), with hashes.
+        # The lock pins torch 2.13 (< 2.15, which regressed MPS int32 matmul on
+        # GitHub's paravirtual macOS runners); keep it below 2.15 when re-locking.
+        run: |
+          uv sync --locked --all-extras --python 3.12
+          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
       - name: Run determinism tests
         env:
           TENSORPOW_DETERMINISM_BACKEND: mps
@@ -189,7 +220,6 @@ jobs:
     # Bounds GPU spend: up to ~35 min of GPU queueing plus setup and tests.
     timeout-minutes: 90
     env:
-      DAYTONA_API_KEY: ${{ secrets.DAYTONA_API_KEY }}
       DAYTONA_GPU_SNAPSHOT: ${{ vars.DAYTONA_GPU_SNAPSHOT || 'daytona-gpu' }}
       DAYTONA_GPU_EXPECTED_DEVICE_TOKENS: ${{ vars.DAYTONA_GPU_EXPECTED_DEVICE_TOKENS || 'h100' }}
       DAYTONA_GPU_QUEUE_TIMEOUT_MINUTES: ${{ vars.DAYTONA_GPU_QUEUE_TIMEOUT_MINUTES }}
@@ -198,20 +228,21 @@ jobs:
       # approved-pr-ci.yml (workflow_run), or the same-repo PR merge ref for
       # trusted-pr-ci.yml, whose code only write-access users can push.
       - name: Checkout trusted scripts
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Set up Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           # No dependency cache next to DAYTONA_API_KEY: approved PR code runs in
           # the default branch's cache scope and could plant a poisoned entry.
           python-version: "3.12"
       - name: Install Daytona runner dependencies
-        run: python -m pip install "daytona>=0.226.0,<0.227.0"
+        run: python -m pip install --require-hashes --no-deps -r .github/requirements/daytona-runner.txt
       - name: Run CUDA determinism in Daytona
         id: cuda
         env:
+          DAYTONA_API_KEY: ${{ secrets.DAYTONA_API_KEY }}
           HEAD_REPO: ${{ inputs.head_repo }}
           HEAD_SHA: ${{ inputs.head_sha }}
         # exec so Python is the step's entry process and receives the cancel SIGINT.
@@ -221,6 +252,8 @@ jobs:
             --sha "$HEAD_SHA"
       - name: Clean up Daytona sandboxes
         if: ${{ always() && steps.cuda.outcome != 'skipped' }}
+        env:
+          DAYTONA_API_KEY: ${{ secrets.DAYTONA_API_KEY }}
         run: python scripts/run_daytona_cuda_ci.py --cleanup
 
   publish-status:

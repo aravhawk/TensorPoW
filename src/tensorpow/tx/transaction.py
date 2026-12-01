@@ -2,10 +2,17 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Final
 
-from tensorpow.crypto.hash import DOMAIN_TX_ID, DOMAIN_TX_SIGHASH, HASH_LEN_BYTES, domain_hash
+from tensorpow.crypto.hash import (
+    DOMAIN_TX_ID,
+    DOMAIN_TX_SIGHASH,
+    DOMAIN_TX_WITNESS_ID,
+    HASH_LEN_BYTES,
+    domain_hash,
+)
 from tensorpow.crypto.signatures import ED25519_PUBLIC_KEY_BYTES, SIG_TYPE_ED25519
 from tensorpow.state.utxo import (
     ACTIVE_TEMPLATES,
@@ -232,17 +239,48 @@ class Transaction:
     serialize = to_bytes
 
     def tx_id(self) -> bytes:
-        """Return `BLAKE3(DOMAIN_TX_ID || canonical_tx_bytes)`."""
+        """Return `BLAKE3(DOMAIN_TX_ID || canonical_tx_bytes_with_empty_witnesses)`.
 
-        return domain_hash(DOMAIN_TX_ID, self.to_bytes())
+        Witnesses are excluded so that nobody, including a signer or multisig
+        co-signer, can change a transaction's id (and so its shard route) after
+        the spend is fixed.
+        """
 
-    def sighash(self, input_index: int) -> bytes:
-        """Return the section-10 signature hash for one input."""
+        return domain_hash(DOMAIN_TX_ID, self._to_bytes(empty_witnesses=True))
+
+    def wtx_id(self) -> bytes:
+        """Return `BLAKE3(DOMAIN_TX_WITNESS_ID || canonical_tx_bytes)`.
+
+        Covers the witnesses; used for the fruit transaction Merkle root and for relay
+        so blocks still commit to the exact bytes they carry.
+        """
+
+        return domain_hash(DOMAIN_TX_WITNESS_ID, self.to_bytes())
+
+    def sighash(self, input_index: int, spent_amounts: Sequence[int]) -> bytes:
+        """Return the section-10 signature hash for one input.
+
+        ``spent_amounts`` are the amounts of the outputs spent by every input, in input
+        order. Committing them means a signer that was given wrong UTXO amounts (for
+        example by a lying UTXO file or RPC) produces an invalid signature instead of
+        silently overpaying the fee.
+        """
 
         _require_u32("input_index", input_index)
         if input_index >= len(self.inputs):
             raise IndexError("input_index outside transaction inputs")
-        payload = self._to_bytes(empty_witnesses=True) + _u32(input_index)
+        amounts = tuple(spent_amounts)
+        if len(amounts) != len(self.inputs):
+            raise ValueError("spent_amounts must have one amount per input")
+        for amount in amounts:
+            _require_u64("spent_amount", amount)
+        payload = b"".join(
+            (
+                self._to_bytes(empty_witnesses=True),
+                _u32(input_index),
+                *(_u64(amount) for amount in amounts),
+            )
+        )
         return domain_hash(DOMAIN_TX_SIGHASH, payload)
 
     def without_witnesses(self) -> Transaction:

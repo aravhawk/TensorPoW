@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
+import tensorpow.consensus.rewards as rewards_module
 from tensorpow.chain.blocks import (
     Anchor,
     FeeFloorEntry,
@@ -18,7 +21,7 @@ from tensorpow.crypto.hash import hash_bytes
 from tensorpow.mempool import ROOT_SHARD_ID, ShardTree
 from tensorpow.node import TensorPowConfig, TensorPowNode
 from tensorpow.pow.challenge import FORMAT_EPOCH, GENESIS_PARENT_HASH
-from tensorpow.state.utxo import TEMPLATE_PKH, UTXO, Outpoint
+from tensorpow.state.utxo import EMPTY_UTXO_ROOT, TEMPLATE_PKH, UTXO, Outpoint
 from tensorpow.tx.transaction import Output
 from tests.adversarial._helpers import (
     OWNER_PUBKEY_HASH,
@@ -31,7 +34,12 @@ from tests.adversarial._helpers import (
 )
 
 
-def test_dag_order_allows_only_one_conflicting_spend(tmp_path: Path) -> None:
+def test_dag_order_allows_only_one_conflicting_spend(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Anchor rewards mature like coinbases (L-8); one anchor of maturity keeps this short.
+    monkeypatch.setattr(rewards_module, "COINBASE_MATURITY_ANCHORS", 1)
     genesis = genesis_anchor()
     funding_fruit = fruit(
         (coinbase_tx(0).to_bytes(),),
@@ -52,6 +60,7 @@ def test_dag_order_allows_only_one_conflicting_spend(tmp_path: Path) -> None:
         template_id=TEMPLATE_PKH,
         owner_pubkey_hash=OWNER_PUBKEY_HASH,
         payload=OWNER_PUBKEY_HASH,
+        lockheight=2,
     )
     left_spend = signed_tx(funded, fee=100, recipient_pubkey_hash=h(900))
     right_spend = signed_tx(funded, fee=101, recipient_pubkey_hash=h(901))
@@ -88,6 +97,7 @@ def test_dag_order_allows_only_one_conflicting_spend(tmp_path: Path) -> None:
             left_fruit,
             right_fruit,
             parent_anchor=funding_anchor.block_hash(),
+            node=node,
         )
         anchored = node.process_anchor(anchor)
 
@@ -112,6 +122,7 @@ def _anchor_for_fruits(
     *fruits: Fruit,
     parent_anchor: bytes,
     anchor_reward_outputs: tuple[Output, ...] = (),
+    node: TensorPowNode | None = None,
 ) -> Anchor:
     if not fruits:
         raise ValueError("at least one fruit is required")
@@ -119,6 +130,13 @@ def _anchor_for_fruits(
     fee_entries = (FeeFloorEntry(ROOT_SHARD_ID, 0),)
     covered = tuple(sorted(fruit_.block_hash() for fruit_ in fruits))
     parent_candidates = covered
+    utxo_state_root = EMPTY_UTXO_ROOT
+    if node is not None:
+        template = node.anchor_template(parent_anchor, covered)
+        utxo_state_root = template.utxo_state_root
+        tree = ShardTree.deserialize(template.shard_tree_bytes)
+        fee_entries = template.fee_floor_entries
+        parent_candidates = template.parent_candidate_hashes
     header = AnchorHeader(
         version=FORMAT_EPOCH,
         parent_anchor=parent_anchor,
@@ -129,6 +147,7 @@ def _anchor_for_fruits(
         anchor_reward_root=anchor_reward_root(anchor_reward_outputs),
         timestamp_ms=max(fruit_.header.timestamp_ms for fruit_ in fruits) + 1,
         nonce=99,
+        utxo_state_root=utxo_state_root,
     )
     return Anchor(
         header=header,

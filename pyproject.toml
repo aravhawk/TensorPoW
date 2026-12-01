@@ -15,7 +15,7 @@ dependencies = [
     "cryptography>=48.0.1,<51.0.0",
     "cython>=3.2.0,<4.0.0",
     "filelock>=4.2.1,<5.0.0",
-    "libp2p>=0.6.0,<0.7.0",
+    "libp2p>=0.8.1,<0.9.0",
     "numpy>=2.0.0,<3.0.0",
     "protobuf>=5.29.0,<7.0.0",
     "reedsolo>=1.7.0,<2.0.0",
@@ -40,6 +40,15 @@ storage = [
 tensorpow-mine = "tensorpow.cli.mine:main"
 tensorpow-node = "tensorpow.cli.node:main"
 tensorpow-wallet = "tensorpow.cli.wallet:main"
+
+[tool.uv]
+# Floors for security-relevant transitive dependencies (see SECURITY notes in PRs).
+# GHSA-vvf4-9x63-8xvv: dnspython < 2.9.2 allows excessive memory/CPU use (DoS).
+# Transitive via libp2p -> multiaddr; keep the resolved version on the fixed release.
+constraint-dependencies = [
+    "dnspython>=2.9.2",
+    "zeroconf>=0.149.16",
+]
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -71,8 +80,3 @@ strict = true
 warn_unreachable = true
 warn_unused_configs = true
 pretty = true
-
-[tool.uv]
-# GHSA-vvf4-9x63-8xvv: dnspython < 2.9.2 allows excessive memory/CPU use (DoS).
-# Transitive via libp2p -> multiaddr; keep the resolved version on the fixed release.
-constraint-dependencies = ["dnspython>=2.9.2"]

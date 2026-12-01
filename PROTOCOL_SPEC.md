@@ -10,6 +10,44 @@ This document uses "MUST", "MUST NOT", "SHOULD", and "MAY" in their normal
 standards sense. All consensus integers are unsigned and little-endian unless a
 field explicitly says otherwise.
 
+### Consensus changelog
+
+Pre-launch rules revision 3 (security review of 2026-11-17 and its follow-ups). No
+network has launched, so this is a clean break, not a hardfork. Nodes record the
+revision in their data dir (`CONSENSUS_RULES_VERSION = 3`) and refuse a data dir
+written under other rules, including any data dir stamped with revision 2 by an
+earlier pre-release build (those builds could stamp revision 2 over leftover state
+and predate the anchor body bound below). A refused data dir keeps its old stamp.
+Operators must move such data dirs aside and resync. Only an empty, unversioned
+data dir is stamped with the current revision.
+
+- Anchor parent candidates are derived from the anchor chain's covered past only
+  (section 4, Anchor Body).
+- `parent_bitmap` must be minimally encoded, and the fruit PoW preimage commits
+  the exact bitmap bytes (sections 3 and 4).
+- Fruit coinbase outputs use fruit-hash-derived outpoints, and a transaction id is
+  applied at most once per branch (section 10).
+- Shard tree and fee floors are recomputed by validators, and split/merge are
+  MUST rules (sections 11 and 12).
+- The anchor header commits `utxo_state_root`, the parent post-state, and the anchor
+  PoW preimage covers it. The genesis anchor hash changes for the same ceremony
+  inputs (sections 4, 8 and 17).
+- The signature hash commits all spent input amounts (section 10).
+- `tx_id` excludes witnesses; the new `wtx_id` covers them and feeds
+  `tx_merkle_root` (section 10).
+- Anchor reward outputs mature like coinbase outputs (section 16).
+- Ed25519 edge-case acceptance is explicit (section 2).
+- Gossip topics are chain-scoped and payload ceilings are lower (section 13).
+- Fruit validity depends only on the fruit and the committed data it names: spends
+  are validated against the post-state of the fruit's `latest_anchor` branch (not a
+  node's active tip), transactions already applied on that branch are inert, and a
+  genesis-parent (root) fruit is valid only while its `latest_anchor` commits an
+  empty parent-candidate list. Honest nodes reach the same verdict in any receipt
+  order (sections 3 and 10).
+- The serialized anchor body is bounded by `MAX_ANCHOR_BODY_BYTES`, which is also
+  the anchor gossip ceiling, so every consensus-valid anchor is relayable (sections
+  4 and 13).
+
 ---
 
 ## 1. Overview & Invariants
@@ -81,6 +119,15 @@ SIG_DISPATCH = {
 Unknown signature types MUST fail validation. `SIG_TYPE_ML_DSA_RESERVED` is a
 reserved identifier and MUST NOT validate before a hardfork activates it.
 
+Ed25519 acceptance is defined explicitly rather than by any library's edge-case
+behaviour. In addition to RFC 8032 cofactorless verification, a signature MUST be
+rejected when:
+
+- `S` (bytes 32..63 of the signature, little-endian) is `>= L`, the group order;
+- the public key `A` or the signature's `R` (bytes 0..31) is a non-canonical point
+  encoding (the 255-bit `y` value is `>= p = 2^255 - 19`);
+- `A` or `R` is a small-order point (order 1, 2, 4 or 8).
+
 Signature verification MUST use a constant-time library implementation. Batch
 verification MAY be used, but the result MUST be identical to verifying each
 signature independently and rejecting if any item fails. Batch verification is a
@@ -144,6 +191,8 @@ fruit_pow_preimage =
     sig_type_supported_u16_le ||
     parent_count_u16_le ||
     effective_parent_hashes ||
+    parent_bitmap_len_u16_le ||
+    parent_bitmap ||
     latest_anchor ||
     tx_merkle_root ||
     timestamp_ms_u64_le ||
@@ -163,12 +212,16 @@ anchor_pow_preimage =
     shard_tree_state_root ||
     fee_floor_set_root ||
     anchor_reward_root ||
+    utxo_state_root ||
     timestamp_ms_u64_le ||
     nonce_u64_le
 ```
 
 `effective_parent_hashes` are encoded in the canonical order defined in section
-4. The BLAKE3 XOF inputs are:
+4. `parent_bitmap` is the exact bitmap byte string from the fruit header, so every
+fruit-header byte that feeds `fruit_hash` is also bound by the proof of work and
+one solution cannot be re-encoded into a second valid fruit. The BLAKE3 XOF
+inputs are:
 
 ```text
 A_bytes = BLAKE3_XOF(DOMAIN_POW_MATRIX_A || pow_preimage, POW_MATRIX_BYTES)
@@ -227,7 +280,7 @@ Fruit header byte layout:
 |---|---:|---:|---|
 | `version` | `uint16` | `U16_BYTES` | MUST equal `FORMAT_EPOCH`. |
 | `sig_type_supported` | `uint16` bitmask | `U16_BYTES` | MUST include `SIG_TYPE_ED25519_BIT`. Unknown active bits invalid. |
-| `parent_selected` | hash | `HASH_LEN_BYTES` | MUST reference a known fruit or equal `GENESIS_PARENT_HASH` only for genesis. |
+| `parent_selected` | hash | `HASH_LEN_BYTES` | MUST reference a known fruit, or equal `GENESIS_PARENT_HASH` only when the `latest_anchor` body has an empty parent-candidate list. |
 | `parent_bitmap_len` | `uint16` | `U16_BYTES` | MUST be `<= PARENT_BITMAP_MAX_BYTES`. |
 | `parent_bitmap` | bytes | `parent_bitmap_len` | Additional parents over the latest-anchor candidate window. |
 | `latest_anchor` | hash | `HASH_LEN_BYTES` | MUST reference the latest known anchor chosen by the miner. |
@@ -246,6 +299,12 @@ serialization-derived checks is `parent_selected`, then selected candidate
 hashes in parent-candidate-list order. The set MUST NOT contain duplicates. Bits
 beyond the candidate list MUST be zero.
 
+`parent_bitmap` MUST be minimally encoded: a non-empty bitmap MUST NOT end in a
+zero byte, and its length MUST NOT exceed `ceil(parent_candidate_count /
+BYTE_BITS)`. An empty bitmap selects no candidates. Together with the bitmap
+binding in the PoW preimage (section 3), this makes the fruit header a unique
+encoding of its effective parent set.
+
 ### Fruit Body
 
 Fruit body byte layout:
@@ -259,9 +318,27 @@ Fruit body byte layout:
 
 The first transaction MUST be a coinbase transaction for the fruit miner. All
 other transactions MUST be valid non-coinbase transactions assigned to the
-fruit's `shard_id`. `tx_merkle_root` is the Merkle root of transaction IDs in
+fruit's `shard_id`. `tx_merkle_root` is the Merkle root of transaction witness IDs (`wtx_id`) in
 body order. Empty transaction bodies are invalid because the coinbase is
 mandatory.
+
+Fruit validity MUST be a function of the fruit and the committed data it names
+only, never of the validating node's active anchor tip or of which other blocks it
+has received. Non-coinbase transactions are validated, in body order, against the
+post-state of the anchor branch ending at `latest_anchor`: its UTXO set, shard
+tree and fee floors, with lock and maturity checks at that anchor's height plus
+one and the fruit's `timestamp_ms`. A transaction whose `tx_id` was already
+applied on that branch is inert, as at anchor application (section 10). The
+coinbase claim is bounded by the interval subsidy at that height, from that
+branch's minted supply, plus the tips of the fruit's own transactions. The anchor
+that covers the fruit re-applies its transactions against its own parent
+post-state. A missing dependency (`latest_anchor` or a parent) is a temporary
+condition: the same fruit is valid once the dependency is known.
+
+A fruit MAY use `GENESIS_PARENT_HASH` as `parent_selected` only when the body of
+its `latest_anchor` has an empty parent-candidate list, i.e. no fruit is covered
+on that anchor branch yet. Several such root fruits can coexist; GHOSTDAG and the
+anchor chain order them.
 
 `MAX_FRUIT_PAYLOAD_BYTES` is evaluated over the serialized non-header fruit
 payload: `tx_count_u16_le || repeated(tx_len_u16_le || tx_bytes)`. It excludes
@@ -287,8 +364,17 @@ Anchor header byte layout:
 | `shard_tree_state_root` | hash | `HASH_LEN_BYTES` | MUST equal serialized shard tree commitment. |
 | `fee_floor_set_root` | hash | `HASH_LEN_BYTES` | MUST equal serialized fee-floor commitment. |
 | `anchor_reward_root` | hash | `HASH_LEN_BYTES` | MUST equal root of anchor reward outputs. |
+| `utxo_state_root` | hash | `HASH_LEN_BYTES` | MUST equal the section-8 UTXO root after applying the parent anchor; the empty-set root in genesis. |
 | `timestamp_ms` | `uint64` | `U64_BYTES` | MUST pass timestamp rules in section 7. |
 | `nonce` | `uint64` | `U64_BYTES` | Any value in `uint64` range. |
+
+`utxo_state_root` commits the post-state of the *parent* anchor (the state the
+anchor's covered fruits are validated against). It does not commit this
+anchor's own result, which would be circular because anchor reward outpoints
+are derived from this anchor's hash. The field is bound by the anchor PoW
+preimage, so a syncing node can take the UTXO root at anchor `N - 1` from the
+PoW-verified header of anchor `N` and MUST NOT accept a snapshot or diff whose
+root differs from it.
 
 ### Anchor Body
 
@@ -310,6 +396,12 @@ Anchor body byte layout:
 | `anchor_reward_outputs` | repeated `len || output` | variable | Each output length is `uint16`; root MUST match `anchor_reward_root`. |
 | `genesis_commitment` | hash | `HASH_LEN_BYTES` | MUST be zero except in the genesis anchor. |
 
+The whole serialized anchor body (`header_len` through `genesis_commitment`) MUST
+be `<= MAX_ANCHOR_BODY_BYTES`. This bounds `covered_fruit_count` and the anchor
+reward outputs, and it is the same value as `MAX_ANCHOR_WIRE_PAYLOAD_BYTES`, so a
+consensus-valid anchor always fits the gossip ceiling. Anchor templates MUST NOT
+offer a covered fruit set that cannot fit.
+
 Each fee-floor entry is:
 
 | Field | Type | Bytes | Validation |
@@ -318,8 +410,35 @@ Each fee-floor entry is:
 | `floor_matoms_per_kb` | `uint64` | `U64_BYTES` | Any value in `uint64` range. |
 
 `parent_candidate_hashes` are the selected frontier a miner may additionally
-reference in subsequent fruit headers. The list is sorted by descending blue
-score, then ascending fruit hash, and truncated to `PARENT_CANDIDATE_MAX_COUNT`.
+reference in subsequent fruit headers. The list MUST be derived only from data
+the anchor commits to, never from the validating node's full local fruit set:
+
+1. Let `C(A)` be the past-closure of every fruit covered by anchor `A` and by
+   every ancestor anchor of `A`: each covered fruit plus all of its fruit
+   ancestors through effective parent edges. `C(genesis)` is empty.
+2. The frontier `F(A)` is every fruit in `C(A)` that is not an effective parent
+   of another fruit in `C(A)`. Equivalently, with `N = C(A) \ C(parent(A))`,
+   `F(A) = (F(parent(A)) ∪ N) \ parents(N)`.
+3. The list is `F(A)` sorted by descending GHOSTDAG blue score (which depends
+   only on each fruit's own past), then ascending fruit hash, truncated to
+   `PARENT_CANDIDATE_MAX_COUNT`.
+
+Fruits that are known to a node but are neither covered by the anchor chain nor
+ancestors of covered fruits MUST NOT affect the list. Two nodes that can both
+validate an anchor therefore always agree on its candidate list.
+
+An anchor that names covered fruits a node has not stored yet is not invalid; it
+cannot be validated yet. A node SHOULD hold such an anchor (and a child of a held
+anchor) once its PoW and every check that does not need the missing fruits pass,
+and connect it when the fruits arrive, so its chain choice does not depend on
+whether a covered fruit arrived before or after the anchor covering it. Anchors
+failing any other check are rejected, not held. The reference node holds at most
+`MAX_PENDING_ANCHORS = 16` anchors totalling at most
+`MAX_PENDING_ANCHOR_BYTES = 4 * MAX_ANCHOR_BODY_BYTES`; when full it evicts the held
+anchor with the lowest cumulative work (earliest held first among equal work, never
+the new anchor's held ancestors) together with its held descendants, or refuses the
+new anchor if it has less work than every evictable one. This is relay policy and
+does not change anchor validity.
 
 The fee-floor set root is the ordered Merkle root of canonical fee-floor entries
 using `DOMAIN_FEE_FLOOR`. The shard tree root is
@@ -523,6 +642,11 @@ Inclusion and non-inclusion proofs MUST verify against the root using only
 canonical node encodings. A proof with duplicate siblings, wrong depth, or
 non-canonical side markers is invalid.
 
+State sync (UTXO snapshots or diffs) MUST verify the resulting UTXO root against
+an `utxo_state_root` taken from a PoW-verified anchor header on the selected
+chain. A root supplied by the serving peer, including the target root inside a
+diff, is untrusted.
+
 ---
 
 ## 9. Address Format
@@ -556,17 +680,29 @@ can identify one, but error-location reporting is not consensus critical.
 Transaction ID:
 
 ```text
-tx_id = BLAKE3(DOMAIN_TX_ID || canonical_tx_bytes)
+tx_id = BLAKE3(DOMAIN_TX_ID || canonical_tx_bytes_with_empty_witnesses)
+wtx_id = BLAKE3(DOMAIN_TX_WITNESS_ID || canonical_tx_bytes)
 ```
+
+`tx_id` excludes witnesses, so no party (including a signer or multisig co-signer)
+can change a transaction's id, outpoints or shard route after the spend is fixed.
+`wtx_id` covers the full bytes and is used for the fruit `tx_merkle_root` and for
+compact relay, so fruits still commit to the exact witnesses they carry. Shard
+routing, outpoints, mempool identity and duplicate detection use `tx_id`.
 
 Signature hash:
 
 ```text
-sighash = BLAKE3(DOMAIN_TX_SIGHASH || canonical_tx_bytes_with_empty_witnesses || input_index_u32_le)
+sighash = BLAKE3(DOMAIN_TX_SIGHASH || canonical_tx_bytes_with_empty_witnesses
+                 || input_index_u32_le || spent_amount_u64_le[0] || ... || spent_amount_u64_le[n-1])
 ```
 
 `input_index_u32_le` is exactly `U32_BYTES` little-endian bytes. Implementations MUST NOT encode the
 signature-hash input index as `uint16`, even though `input_count` is a `uint16`.
+`spent_amount_u64_le[i]` is the `amount_matoms` of the output spent by input `i`, for every
+input in input order. Committing the spent amounts means a signer that was given a wrong UTXO
+amount (for example by an unauthenticated UTXO file or RPC response) produces a signature that
+is invalid on chain instead of silently overpaying the fee.
 
 Transaction byte layout:
 
@@ -606,6 +742,27 @@ Output layout:
 Coinbase transactions MUST have `input_count == COINBASE_INPUT_COUNT`, MUST be
 the first transaction in a fruit, and MUST NOT mint more than the fruit's
 assigned subsidy plus tips.
+
+Coinbase outputs are NOT created at `Outpoint(coinbase_tx_id, index)`. Because a
+coinbase has no inputs, two coinbases with identical outputs share a `tx_id`, so
+that outpoint would not be unique. Fruit coinbase output `index` is created at:
+
+```text
+Outpoint(BLAKE3("fruitcoinbaseout:" || fruit_hash), index)
+```
+
+Anchor reward output `index` is created at
+`Outpoint(BLAKE3("anchorreward:" || anchor_hash), index)`. Both hashes are bound
+by proof of work and chain back to the genesis anchor, so every root outpoint is
+unique within a chain and differs between chains. All other outpoints
+descend from these by `tx_id`, so a spent outpoint can never be recreated and a
+signed spend can never be replayed, on the same chain or across mainnet and
+testnet.
+
+A non-coinbase transaction is applied at most once per anchor branch. If a
+covered fruit carries a transaction whose `tx_id` was already applied by an
+earlier fruit in the same anchor or by an ancestor anchor, that copy is ignored:
+it creates no outputs, earns no tip and is not re-validated.
 
 ### Script Templates
 
@@ -671,15 +828,36 @@ Shard utilization for a leaf over a window is:
 payload_bytes_confirmed / (MAX_FRUIT_PAYLOAD_BYTES * fruit_slots_observed)
 ```
 
-Split rule: a leaf SHOULD split when utilization is at least
+Split rule: a leaf MUST split when utilization is at least
 `SHARD_SPLIT_THRESHOLD_PCT` for `SHARD_SPLIT_WINDOW_ANCHORS` consecutive anchors.
 A split is invalid if it would exceed `SHARD_MAX_DEPTH`.
 
-Merge rule: sibling leaves SHOULD merge when both siblings stay at or below
+Merge rule: sibling leaves MUST merge when both siblings stay at or below
 `SHARD_MERGE_THRESHOLD_PCT` for `SHARD_MERGE_WINDOW_ANCHORS`. Concurrent
-split/merge operations for different parents may be committed in one anchor.
-Conflicting operations for the same parent are ordered by anchor order; later
-conflicts are queued.
+split/merge operations for different parents are committed in one anchor.
+
+Shard-tree and fee-floor commitments are consensus-checked, not miner-chosen.
+For every non-genesis anchor, validators MUST recompute the committed
+`shard_tree_bytes` and `fee_floor_entries` from the parent branch state and the
+anchor's covered fruits, and MUST reject the anchor unless both match exactly:
+
+1. Walk covered fruits in canonical covered order (section 5). Each fruit whose
+   `shard_id` is a leaf of the parent tree appends one fee-floor sample
+   `(fees, payload_bytes)` to that leaf's window, where `fees` is the sum of
+   `inputs - outputs` over the fruit's applied non-coinbase transactions and
+   `payload_bytes` is the fruit's serialized non-header payload size.
+2. Every parent leaf records one utilization sample for the anchor:
+   `payload_bytes_confirmed` is the sum over its covered fruits and
+   `fruit_slots_observed` is `max(1, covered_fruit_count_in_leaf)`.
+3. Apply every split and merge whose rule above holds over the leaf's most recent
+   samples, splits in ascending shard id. Splits that would make the serialized
+   tree exceed `SHARD_TREE_MAX_BYTES` are dropped from the highest shard id down.
+4. Every leaf of the resulting tree commits the next floor (section 12). Split
+   children inherit the parent's previous floor and fee window. A merged parent
+   takes the larger child floor and both child windows in confirmation order.
+   New leaves start with empty utilization history.
+
+The genesis anchor commits the root tree and a zero root floor.
 
 Shard-tree commitments use:
 
@@ -723,7 +901,10 @@ next_floor = floor((FEE_FLOOR_EWMA_PREV_WEIGHT * previous_floor
 ```
 
 The window is the shard's last `FEE_FLOOR_WINDOW_FRUITS` confirmed fruits. Empty
-windows use `recent_rate = FEE_FLOOR_MIN_MATOMS_PER_KB`.
+windows use `recent_rate = FEE_FLOOR_MIN_MATOMS_PER_KB`. `previous_floor` is the
+floor committed by the parent anchor. Each anchor commits `next_floor` for every
+leaf, and validators recompute it as described in section 11. An anchor whose
+committed floor differs from the recomputed value is invalid.
 
 At confirmation:
 
@@ -750,13 +931,33 @@ The wire protocol uses libp2p with:
 - Kademlia peer discovery.
 - Gossipsub 2.0 topic gossip.
 
-Consensus topic names:
+Consensus topic names are scoped by chain id so mainnet and testnet gossip can
+never mix (`chain_id` is `GENESIS_CHAIN_ID_MAINNET` or `GENESIS_CHAIN_ID_TESTNET`):
 
 | Payload | Topic |
 |---|---|
-| Fruits | `TOPIC_FRUITS` |
-| Anchors | `TOPIC_ANCHORS` |
-| Shard transactions | `TOPIC_TXS_PREFIX || shard_id_hex || TOPIC_TXS_SUFFIX` |
+| Fruits | `TOPIC_FRUITS_PREFIX || chain_id` |
+| Anchors | `TOPIC_ANCHORS_PREFIX || chain_id` |
+| Shard transactions | `TOPIC_TXS_PREFIX || shard_id_hex || "/" || chain_id` |
+
+`TOPIC_FRUITS`, `TOPIC_ANCHORS` and `TOPIC_TXS_SUFFIX` in the constants table are
+the mainnet instances.
+
+Gossip MUST use strict message signing. Every subscribed topic MUST have a
+validator that rejects (and does not forward) a message whose envelope fails to
+decode, whose `message_type` does not match the topic, whose payload exceeds the
+per-type ceiling below, or whose consensus payload fails cheap structural
+checks. Invalid messages count against the forwarding peer, and peers that
+exceed the local strike limit are blacklisted. Nodes SHOULD bound total and
+per-peer connections and SHOULD run Kademlia in client mode unless they are
+designated public bootstrap/DHT servers.
+
+| Message | Max payload bytes |
+|---|---:|
+| `MSG_TYPE_FRUIT` | `MAX_FRUIT_WIRE_PAYLOAD_BYTES` |
+| `MSG_TYPE_TX` | `MAX_TX_WIRE_PAYLOAD_BYTES` |
+| `MSG_TYPE_ANCHOR` | `MAX_ANCHOR_WIRE_PAYLOAD_BYTES` |
+| other types | `WIRE_MAX_PAYLOAD_BYTES` |
 
 Messages MUST begin with:
 
@@ -952,12 +1153,14 @@ The reward split within each anchor interval is pure work proportional as
 defined in section 6. Fruit miners claim the fruit pool plus realized tips
 through fruit coinbase transactions. Anchor miners claim at most the anchor pool
 through `anchor_reward_outputs`, which are committed by `anchor_reward_root` in
-the anchor header and use anchor-hash-derived outpoints. Coinbase outputs mature
-after `COINBASE_MATURITY_ANCHORS`. Transactions covered by an anchor are
+the anchor header and use anchor-hash-derived outpoints (section 10). Fruit coinbase
+outputs and anchor reward outputs both mature after `COINBASE_MATURITY_ANCHORS`. Transactions covered by an anchor are
 validated against that anchor's post-application height for lockheight and
-coinbase-maturity checks. Therefore a fruit coinbase output created in anchor
-height `H` is first spendable by a transaction covered in anchor height
-`H + COINBASE_MATURITY_ANCHORS`.
+coinbase-maturity checks. Therefore a fruit coinbase output or anchor reward
+output created in anchor height `H` is first spendable by a transaction covered in
+anchor height `H + COINBASE_MATURITY_ANCHORS`. Mempool admission evaluates lock
+and maturity conditions at the next covering height (`active_height + 1`) and the
+local wall clock, which is when a fruit could include the transaction.
 
 ---
 
@@ -1003,7 +1206,8 @@ genesis_commitment = BLAKE3(
 
 The genesis anchor uses `GENESIS_PARENT_HASH` as `parent_anchor`, empty fruit
 set root, empty parent candidate root, root shard tree, zero fee floor for the
-root shard, and the computed `genesis_commitment` field in its body. Genesis
+root shard, the empty UTXO root as `utxo_state_root`, and the computed
+`genesis_commitment` field in its body. Genesis
 creates no UTXO and pays no reward.
 
 The genesis anchor hash is `BLAKE3(serialized_genesis_anchor)` so the chain ID,
@@ -1052,6 +1256,7 @@ roots.
 | `DOMAIN_TX_SIGHASH` | `0x21` | Transaction signature hash domain. |
 | `DOMAIN_OUTPOINT` | `0x22` | Outpoint key domain. |
 | `DOMAIN_UTXO` | `0x23` | UTXO value hash domain. |
+| `DOMAIN_TX_WITNESS_ID` | `0x24` | Transaction witness ID domain. |
 | `DOMAIN_MERKLE_LEAF` | `0x30` | Merkle leaf domain. |
 | `DOMAIN_MERKLE_NODE` | `0x31` | Merkle internal node domain. |
 | `DOMAIN_MERKLE_EMPTY` | `0x32` | Empty subtree domain. |
@@ -1132,6 +1337,7 @@ roots.
 | `DYNAMIC_K_D_MAX_MAX_MS` | `5000` | Reserved upper propagation-delay bound. |
 | `PARENT_BITMAP_MAX_BYTES` | `1250` | Bitmap bytes for `DYNAMIC_K_MAX` candidates. |
 | `PARENT_CANDIDATE_MAX_COUNT` | `10000` | Maximum anchor parent candidates. |
+| `MAX_ANCHOR_BODY_BYTES` | `2097152` | Maximum serialized anchor body; equals `MAX_ANCHOR_WIRE_PAYLOAD_BYTES`. |
 | `ADVERSARY_REORG_COMPUTE_PCT_LIMIT` | `40` | Regression-test attacker limit. |
 
 ### Transactions and Scripts
@@ -1189,7 +1395,10 @@ roots.
 | `WIRE_MAGIC` | `54504f57` | ASCII `TPOW`. |
 | `WIRE_MAGIC_BYTES` | `4` | Wire magic length. |
 | `WIRE_CHECKSUM_BYTES` | `4` | Payload checksum length. |
-| `WIRE_MAX_PAYLOAD_BYTES` | `16777216` | Max wire payload size. |
+| `WIRE_MAX_PAYLOAD_BYTES` | `4194304` | Max wire payload size for any message type. |
+| `MAX_FRUIT_WIRE_PAYLOAD_BYTES` | `16384` | Max fruit message payload. |
+| `MAX_TX_WIRE_PAYLOAD_BYTES` | `8192` | Max transaction message payload. |
+| `MAX_ANCHOR_WIRE_PAYLOAD_BYTES` | `2097152` | Max anchor message payload; MUST equal `MAX_ANCHOR_BODY_BYTES`. |
 | `MSG_TYPE_FRUIT` | `0x0001` | Fruit wire message. |
 | `MSG_TYPE_ANCHOR` | `0x0002` | Anchor wire message. |
 | `MSG_TYPE_TX` | `0x0003` | Transaction wire message. |
@@ -1206,10 +1415,12 @@ roots.
 | `CODEC_ERLAY` | `0x0003` | Erlay sketch codec. |
 | `CODEC_LEARNED` | `0x0004` | Learned residual codec. |
 | `CODEC_TOPOLOGY` | `0x0005` | Anchor topology codec. |
-| `TOPIC_FRUITS` | `tensorpow/fruits/main` | Fruit gossip topic. |
-| `TOPIC_ANCHORS` | `tensorpow/anchors/main` | Anchor gossip topic. |
+| `TOPIC_FRUITS_PREFIX` | `tensorpow/fruits/` | Fruit gossip topic prefix. |
+| `TOPIC_ANCHORS_PREFIX` | `tensorpow/anchors/` | Anchor gossip topic prefix. |
+| `TOPIC_FRUITS` | `tensorpow/fruits/tensorpow-mainnet` | Mainnet fruit gossip topic. |
+| `TOPIC_ANCHORS` | `tensorpow/anchors/tensorpow-mainnet` | Mainnet anchor gossip topic. |
 | `TOPIC_TXS_PREFIX` | `tensorpow/txs/` | Shard tx topic prefix. |
-| `TOPIC_TXS_SUFFIX` | `/main` | Shard tx topic suffix. |
+| `TOPIC_TXS_SUFFIX` | `/tensorpow-mainnet` | Mainnet shard tx topic suffix. |
 | `RECOMMENDED_BANDWIDTH_BYTES_PER_SEC` | `10000000` | Operator bandwidth recommendation. |
 | `ERLAY_INTERVAL_MS` | `8000` | Erlay reconciliation interval. |
 | `ERLAY_FIELD_BITS` | `64` | Erlay GF field width. |

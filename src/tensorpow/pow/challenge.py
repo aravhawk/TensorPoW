@@ -17,6 +17,7 @@ from tensorpow.crypto.hash import (
 )
 from tensorpow.crypto.signatures import SIG_TYPE_ED25519_BIT
 from tensorpow.pow.kernel import POW_MATRIX_DIM
+from tensorpow.state.utxo import EMPTY_UTXO_ROOT
 
 FORMAT_EPOCH: Final[int] = 0
 U16_MAX: Final[int] = 0xFFFF
@@ -37,6 +38,7 @@ class FruitPowHeader:
     timestamp_ms: int
     shard_id: int
     nonce: int
+    parent_bitmap: bytes = b""
 
     def __post_init__(self) -> None:
         _require_u16("version", self.version)
@@ -44,6 +46,10 @@ class FruitPowHeader:
         if self.sig_type_supported & SIG_TYPE_ED25519_BIT == 0:
             raise ValueError("sig_type_supported must include SIG_TYPE_ED25519_BIT")
         _require_hash_tuple("effective_parent_hashes", self.effective_parent_hashes)
+        if not isinstance(self.parent_bitmap, bytes):
+            raise TypeError("parent_bitmap must be bytes")
+        if len(self.parent_bitmap) > U16_MAX:
+            raise ValueError("parent_bitmap must fit in uint16 length")
         _require_hash("latest_anchor", self.latest_anchor)
         _require_hash("tx_merkle_root", self.tx_merkle_root)
         _require_u64("timestamp_ms", self.timestamp_ms)
@@ -64,10 +70,12 @@ class AnchorPowHeader:
     anchor_reward_root: bytes
     timestamp_ms: int
     nonce: int
+    utxo_state_root: bytes = EMPTY_UTXO_ROOT
 
     def __post_init__(self) -> None:
         _require_u16("version", self.version)
         _require_hash("parent_anchor", self.parent_anchor)
+        _require_hash("utxo_state_root", self.utxo_state_root)
         _require_hash("fruit_set_root", self.fruit_set_root)
         _require_hash("parent_candidate_root", self.parent_candidate_root)
         _require_hash("shard_tree_state_root", self.shard_tree_state_root)
@@ -92,6 +100,8 @@ def fruit_pow_preimage(header: FruitPowHeader) -> bytes:
             _u16(header.sig_type_supported),
             _u16(len(header.effective_parent_hashes)),
             b"".join(header.effective_parent_hashes),
+            _u16(len(header.parent_bitmap)),
+            header.parent_bitmap,
             header.latest_anchor,
             header.tx_merkle_root,
             _u64(header.timestamp_ms),
@@ -116,6 +126,7 @@ def anchor_pow_preimage(header: AnchorPowHeader) -> bytes:
             header.shard_tree_state_root,
             header.fee_floor_set_root,
             header.anchor_reward_root,
+            header.utxo_state_root,
             _u64(header.timestamp_ms),
             _u64(header.nonce),
         )

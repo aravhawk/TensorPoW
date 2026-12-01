@@ -21,6 +21,7 @@ from tensorpow.pow.challenge import (
     AnchorPowHeader,
     FruitPowHeader,
 )
+from tensorpow.state.utxo import EMPTY_UTXO_ROOT
 
 U16_BYTES: Final[int] = 2
 U32_BYTES: Final[int] = 4
@@ -53,6 +54,8 @@ class FruitHeader:
         _require_sig_mask(self.sig_type_supported)
         require_hash("parent_selected", self.parent_selected)
         _require_bytes("parent_bitmap", self.parent_bitmap, max_len=PARENT_BITMAP_MAX_BYTES)
+        if self.parent_bitmap and self.parent_bitmap[-1] == 0:
+            raise ValueError("parent_bitmap must be minimally encoded (no trailing zero byte)")
         require_hash("latest_anchor", self.latest_anchor)
         require_hash("tx_merkle_root", self.tx_merkle_root)
         _require_uint("timestamp_ms", self.timestamp_ms, U64_MAX)
@@ -109,6 +112,8 @@ class FruitHeader:
     def effective_parent_hashes(self, parent_candidates: tuple[bytes, ...]) -> tuple[bytes, ...]:
         for parent_hash in parent_candidates:
             require_hash("parent_candidate", parent_hash)
+        if len(self.parent_bitmap) > (len(parent_candidates) + 7) // 8:
+            raise ValueError("parent_bitmap is longer than the parent candidate list requires")
         selected = [self.parent_selected]
         for index, candidate in enumerate(parent_candidates):
             if index // 8 < len(self.parent_bitmap) and (
@@ -131,6 +136,7 @@ class FruitHeader:
             timestamp_ms=self.timestamp_ms,
             shard_id=self.shard_id,
             nonce=self.nonce,
+            parent_bitmap=self.parent_bitmap,
         )
 
 
@@ -147,10 +153,12 @@ class AnchorHeader:
     anchor_reward_root: bytes
     timestamp_ms: int
     nonce: int
+    utxo_state_root: bytes = EMPTY_UTXO_ROOT
 
     def __post_init__(self) -> None:
         _require_format_epoch(self.version)
         require_hash("parent_anchor", self.parent_anchor)
+        require_hash("utxo_state_root", self.utxo_state_root)
         require_hash("fruit_set_root", self.fruit_set_root)
         require_hash("parent_candidate_root", self.parent_candidate_root)
         require_hash("shard_tree_state_root", self.shard_tree_state_root)
@@ -169,6 +177,7 @@ class AnchorHeader:
                 self.shard_tree_state_root,
                 self.fee_floor_set_root,
                 self.anchor_reward_root,
+                self.utxo_state_root,
                 _u64(self.timestamp_ms),
                 _u64(self.nonce),
             )
@@ -184,12 +193,14 @@ class AnchorHeader:
         shard_tree_state_root = reader.bytes(HASH_LEN_BYTES)
         fee_floor_set_root = reader.bytes(HASH_LEN_BYTES)
         anchor_reward_root = reader.bytes(HASH_LEN_BYTES)
+        utxo_state_root = reader.bytes(HASH_LEN_BYTES)
         timestamp_ms = reader.u64()
         nonce = reader.u64()
         reader.finish()
         try:
             return cls(
                 version=version,
+                utxo_state_root=utxo_state_root,
                 parent_anchor=parent_anchor,
                 fruit_set_root=fruit_set_root,
                 parent_candidate_root=parent_candidate_root,
@@ -216,6 +227,7 @@ class AnchorHeader:
             anchor_reward_root=self.anchor_reward_root,
             timestamp_ms=self.timestamp_ms,
             nonce=self.nonce,
+            utxo_state_root=self.utxo_state_root,
         )
 
 
