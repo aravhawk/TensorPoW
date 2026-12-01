@@ -43,6 +43,8 @@ tensorpow-wallet = "tensorpow.cli.wallet:main"
 
 [tool.uv]
 # Floors for security-relevant transitive dependencies (see SECURITY notes in PRs).
+# GHSA-vvf4-9x63-8xvv: dnspython < 2.9.2 allows excessive memory/CPU use (DoS).
+# Transitive via libp2p -> multiaddr; keep the resolved version on the fixed release.
 constraint-dependencies = [
     "dnspython>=2.9.2",
     "zeroconf>=0.149.16",
