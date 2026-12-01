@@ -33,6 +33,24 @@ MIN_FRUIT_TX_COUNT: Final[int] = 1
 U16_BYTES: Final[int] = 2
 PARENT_CANDIDATE_MAX_COUNT: Final[int] = 10_000
 SHARD_TREE_MAX_BYTES: Final[int] = 262_144
+# Serialized anchor body ceiling. Consensus validity, template construction and the
+# gossip relay ceiling (net.libp2p_node.MAX_ANCHOR_WIRE_PAYLOAD_BYTES) all use this one
+# bound, so every consensus-valid anchor is relayable and no relayable anchor is
+# rejected for size by a peer.
+MAX_ANCHOR_BODY_BYTES: Final[int] = 2_097_152
+U32_BYTES: Final[int] = 4
+_ANCHOR_BODY_FIXED_BYTES: Final[int] = (
+    U16_BYTES  # header_len
+    + U32_BYTES  # covered_fruit_count
+    + U32_BYTES  # parent_candidate_count
+    + U32_BYTES  # shard_tree_len
+    + U32_BYTES  # fee_floor_count
+    + U16_BYTES  # anchor_reward_output_count
+    + HASH_LEN_BYTES  # genesis_commitment
+)
+FEE_FLOOR_ENTRY_BYTES: Final[int] = U32_BYTES + 8
+# version, seven hashes (parent, four roots, reward root, utxo root), timestamp, nonce.
+ANCHOR_HEADER_BYTES: Final[int] = U16_BYTES + 7 * HASH_LEN_BYTES + 2 * 8
 _GENESIS_ROOT_FEE_FLOOR_MATOMS_PER_KB: Final[int] = 0
 
 
@@ -121,17 +139,21 @@ class Anchor:
         _require_hash_tuple("parent_candidate_hashes", self.parent_candidate_hashes)
         if len(self.parent_candidate_hashes) > PARENT_CANDIDATE_MAX_COUNT:
             raise ValueError("too many parent candidates")
+        if not isinstance(self.anchor_reward_outputs, tuple):
+            raise TypeError("anchor_reward_outputs must be a tuple")
+        for output in self.anchor_reward_outputs:
+            if not isinstance(output, Output):
+                raise TypeError("anchor_reward_outputs must contain Output values")
+        if not isinstance(self.shard_tree_bytes, bytes):
+            raise TypeError("shard_tree_bytes must be bytes")
+        if self.body_size_bytes() > MAX_ANCHOR_BODY_BYTES:
+            raise ValueError("anchor body exceeds MAX_ANCHOR_BODY_BYTES")
         if tuple(sorted(self.covered_fruit_hashes)) != self.covered_fruit_hashes:
             raise ValueError("covered fruit hashes must be strictly ascending")
         _require_bytes("shard_tree_bytes", self.shard_tree_bytes, max_len=SHARD_TREE_MAX_BYTES)
         for entry in self.fee_floor_entries:
             if not isinstance(entry, FeeFloorEntry):
                 raise TypeError("fee_floor_entries must contain FeeFloorEntry")
-        if not isinstance(self.anchor_reward_outputs, tuple):
-            raise TypeError("anchor_reward_outputs must be a tuple")
-        for output in self.anchor_reward_outputs:
-            if not isinstance(output, Output):
-                raise TypeError("anchor_reward_outputs must contain Output values")
         if (
             tuple(sorted(self.fee_floor_entries, key=lambda item: item.shard_id))
             != self.fee_floor_entries
@@ -188,8 +210,22 @@ class Anchor:
         payload.extend(self.genesis_commitment)
         return bytes(payload)
 
+    def body_size_bytes(self) -> int:
+        """Return the serialized body length without serializing the body."""
+
+        return anchor_body_size_bytes(
+            covered_fruit_count=len(self.covered_fruit_hashes),
+            parent_candidate_count=len(self.parent_candidate_hashes),
+            shard_tree_len=len(self.shard_tree_bytes),
+            fee_floor_count=len(self.fee_floor_entries),
+            anchor_reward_outputs=self.anchor_reward_outputs,
+            header_len=len(self.header.serialize()),
+        )
+
     @classmethod
     def deserialize(cls, data: bytes) -> Anchor:
+        if isinstance(data, bytes | bytearray) and len(data) > MAX_ANCHOR_BODY_BYTES:
+            raise BlockDecodeError("anchor body exceeds MAX_ANCHOR_BODY_BYTES")
         reader = _BlockReader(data)
         header = AnchorHeader.deserialize(reader.bytes(reader.u16()))
         covered = tuple(reader.bytes(HASH_LEN_BYTES) for _ in range(reader.u32()))
@@ -236,6 +272,34 @@ class Anchor:
         if self.genesis_commitment != bytes(HASH_LEN_BYTES):
             return hash_bytes(self.serialize())
         return self.header.header_hash()
+
+
+def anchor_body_size_bytes(
+    *,
+    covered_fruit_count: int,
+    parent_candidate_count: int,
+    shard_tree_len: int,
+    fee_floor_count: int,
+    anchor_reward_outputs: tuple[Output, ...] = (),
+    header_len: int | None = None,
+) -> int:
+    """Return the serialized anchor body length for the given field sizes.
+
+    Template construction uses this (with no reward outputs) to refuse covered sets
+    that cannot fit under ``MAX_ANCHOR_BODY_BYTES``.
+    """
+
+    if header_len is None:
+        header_len = ANCHOR_HEADER_BYTES
+    reward_bytes = sum(U16_BYTES + len(output.to_bytes()) for output in anchor_reward_outputs)
+    return (
+        _ANCHOR_BODY_FIXED_BYTES
+        + header_len
+        + HASH_LEN_BYTES * (covered_fruit_count + parent_candidate_count)
+        + shard_tree_len
+        + FEE_FLOOR_ENTRY_BYTES * fee_floor_count
+        + reward_bytes
+    )
 
 
 def tx_id(tx_bytes: bytes) -> bytes:

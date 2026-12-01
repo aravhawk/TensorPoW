@@ -40,6 +40,9 @@ other rules. Operators must move such data dirs aside and resync.
   genesis-parent (root) fruit is valid only while its `latest_anchor` commits an
   empty parent-candidate list. Honest nodes reach the same verdict in any receipt
   order (sections 3 and 10).
+- The serialized anchor body is bounded by `MAX_ANCHOR_BODY_BYTES`, which is also
+  the anchor gossip ceiling, so every consensus-valid anchor is relayable (sections
+  4 and 13).
 
 ---
 
@@ -388,6 +391,12 @@ Anchor body byte layout:
 | `anchor_reward_output_count` | `uint16` | `U16_BYTES` | MUST be zero in genesis. |
 | `anchor_reward_outputs` | repeated `len || output` | variable | Each output length is `uint16`; root MUST match `anchor_reward_root`. |
 | `genesis_commitment` | hash | `HASH_LEN_BYTES` | MUST be zero except in the genesis anchor. |
+
+The whole serialized anchor body (`header_len` through `genesis_commitment`) MUST
+be `<= MAX_ANCHOR_BODY_BYTES`. This bounds `covered_fruit_count` and the anchor
+reward outputs, and it is the same value as `MAX_ANCHOR_WIRE_PAYLOAD_BYTES`, so a
+consensus-valid anchor always fits the gossip ceiling. Anchor templates MUST NOT
+offer a covered fruit set that cannot fit.
 
 Each fee-floor entry is:
 
@@ -1311,6 +1320,7 @@ roots.
 | `DYNAMIC_K_D_MAX_MAX_MS` | `5000` | Reserved upper propagation-delay bound. |
 | `PARENT_BITMAP_MAX_BYTES` | `1250` | Bitmap bytes for `DYNAMIC_K_MAX` candidates. |
 | `PARENT_CANDIDATE_MAX_COUNT` | `10000` | Maximum anchor parent candidates. |
+| `MAX_ANCHOR_BODY_BYTES` | `2097152` | Maximum serialized anchor body; equals `MAX_ANCHOR_WIRE_PAYLOAD_BYTES`. |
 | `ADVERSARY_REORG_COMPUTE_PCT_LIMIT` | `40` | Regression-test attacker limit. |
 
 ### Transactions and Scripts
@@ -1371,7 +1381,7 @@ roots.
 | `WIRE_MAX_PAYLOAD_BYTES` | `4194304` | Max wire payload size for any message type. |
 | `MAX_FRUIT_WIRE_PAYLOAD_BYTES` | `16384` | Max fruit message payload. |
 | `MAX_TX_WIRE_PAYLOAD_BYTES` | `8192` | Max transaction message payload. |
-| `MAX_ANCHOR_WIRE_PAYLOAD_BYTES` | `2097152` | Max anchor message payload. |
+| `MAX_ANCHOR_WIRE_PAYLOAD_BYTES` | `2097152` | Max anchor message payload; MUST equal `MAX_ANCHOR_BODY_BYTES`. |
 | `MSG_TYPE_FRUIT` | `0x0001` | Fruit wire message. |
 | `MSG_TYPE_ANCHOR` | `0x0002` | Anchor wire message. |
 | `MSG_TYPE_TX` | `0x0003` | Transaction wire message. |

@@ -1751,3 +1751,33 @@ def test_fruit_spend_is_validated_against_its_named_latest_anchor(
         assert node.utxo_set.by_owner(payee_active.pubkey_hash()) == ()
     finally:
         node.close()
+
+
+def test_anchor_template_refuses_covered_sets_over_the_anchor_body_bound(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    node = _node(tmp_path / "node")
+    genesis = _genesis_anchor()
+    try:
+        assert node.process_anchor(genesis)
+        fruit = _fruit((_coinbase_tx(96).to_bytes(),), latest_anchor=genesis.block_hash(), nonce=96)
+        assert node.process_fruit(fruit)
+        template = node.anchor_template(genesis.block_hash(), (fruit.block_hash(),))
+        size = node_module.anchor_body_size_bytes(
+            covered_fruit_count=len(template.covered_fruit_hashes),
+            parent_candidate_count=len(template.parent_candidate_hashes),
+            shard_tree_len=len(template.shard_tree_bytes),
+            fee_floor_count=len(template.fee_floor_entries),
+        )
+        assert (
+            size
+            == _canonical_anchor(
+                node, (fruit.block_hash(),), parent_anchor=genesis.block_hash()
+            ).body_size_bytes()
+        )
+        monkeypatch.setattr(node_module, "MAX_ANCHOR_BODY_BYTES", size - 1)
+        with pytest.raises(ValueError, match="MAX_ANCHOR_BODY_BYTES"):
+            node.anchor_template(genesis.block_hash(), (fruit.block_hash(),))
+    finally:
+        node.close()

@@ -7,6 +7,7 @@ from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from typing import Any, Final
 
+from tensorpow.chain.blocks import MAX_ANCHOR_BODY_BYTES
 from tensorpow.crypto.hash import hash_bytes
 from tensorpow.crypto.signatures import ED25519_PRIVATE_KEY_BYTES
 from tensorpow.mempool.shard_tree import ShardId, require_shard_id
@@ -39,7 +40,9 @@ KNOWN_MESSAGE_TYPES: Final[frozenset[int]] = frozenset(
 # Per-type payload ceilings, close to the largest canonical object of each type.
 MAX_FRUIT_WIRE_PAYLOAD_BYTES: Final[int] = 16_384
 MAX_TX_WIRE_PAYLOAD_BYTES: Final[int] = 8_192
-MAX_ANCHOR_WIRE_PAYLOAD_BYTES: Final[int] = 2_097_152
+# The anchor relay ceiling IS the consensus anchor body bound, so an anchor that is
+# consensus-valid is always relayable (and vice versa for size).
+MAX_ANCHOR_WIRE_PAYLOAD_BYTES: Final[int] = MAX_ANCHOR_BODY_BYTES
 MAX_PAYLOAD_BYTES_BY_TYPE: Final[dict[int, int]] = {
     MSG_TYPE_FRUIT: MAX_FRUIT_WIRE_PAYLOAD_BYTES,
     MSG_TYPE_ANCHOR: MAX_ANCHOR_WIRE_PAYLOAD_BYTES,

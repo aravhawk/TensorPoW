@@ -14,11 +14,13 @@ from threading import RLock
 from typing import Final, Protocol
 
 from tensorpow.chain.blocks import (
+    MAX_ANCHOR_BODY_BYTES,
     PARENT_CANDIDATE_MAX_COUNT,
     Anchor,
     BlockDecodeError,
     FeeFloorEntry,
     Fruit,
+    anchor_body_size_bytes,
     fruit_payload_size_bytes,
 )
 from tensorpow.chain.headers import HeaderDecodeError
@@ -1341,7 +1343,10 @@ class TensorPowNode:
         """Return the branch-derived body fields for an anchor on ``parent_anchor``.
 
         Anchor miners use this to fill ``parent_candidate_hashes`` and the shard-tree and
-        fee-floor commitments that consensus recomputes for the covered fruit set.
+        fee-floor commitments that consensus recomputes for the covered fruit set. A
+        covered set whose anchor could not fit under ``MAX_ANCHOR_BODY_BYTES`` (the same
+        bound consensus and gossip enforce) is refused; reward outputs must fit in the
+        remaining budget.
         """
 
         with self._state_lock:
@@ -1362,13 +1367,23 @@ class TensorPowNode:
                 or transition.policy is None
             ):
                 raise ValueError(f"covered fruits cannot be anchored: {transition.error}")
+            shard_tree_bytes = transition.policy.tree.serialize()
+            fee_floor_entries = _fee_floor_entries(transition.policy)
+            body_size = anchor_body_size_bytes(
+                covered_fruit_count=len(covered),
+                parent_candidate_count=len(transition.candidate_update.candidates),
+                shard_tree_len=len(shard_tree_bytes),
+                fee_floor_count=len(fee_floor_entries),
+            )
+            if body_size > MAX_ANCHOR_BODY_BYTES:
+                raise ValueError("covered fruit set exceeds MAX_ANCHOR_BODY_BYTES")
             return AnchorTemplate(
                 parent_anchor=parent_anchor,
                 height=parent_meta.height + 1,
                 covered_fruit_hashes=covered,
                 parent_candidate_hashes=transition.candidate_update.candidates,
-                shard_tree_bytes=transition.policy.tree.serialize(),
-                fee_floor_entries=_fee_floor_entries(transition.policy),
+                shard_tree_bytes=shard_tree_bytes,
+                fee_floor_entries=fee_floor_entries,
                 utxo_state_root=state.utxo_set.merkle_root(),
             )
 
