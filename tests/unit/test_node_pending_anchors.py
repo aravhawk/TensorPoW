@@ -3,9 +3,10 @@
 An anchor whose PoW and fruit-independent checks pass but which names covered fruits
 not stored yet (directly or through a held parent anchor) is held and connected once
 the fruits arrive. The buffer is capped by count and bytes; anything failing another
-check is rejected outright, never held. In particular ``utxo_state_root`` commits to the
-parent's post-state, so it is checked before holding whenever the parent is connected,
-and as soon as a held parent connects otherwise.
+check is rejected outright, never held. In particular ``utxo_state_root``, the anchor
+reward pool and the set of already-claimed fruit coinbases all depend only on the
+parent's post-state, so they are checked before holding whenever the parent is
+connected, and as soon as a held parent connects otherwise.
 """
 
 from __future__ import annotations
@@ -16,12 +17,15 @@ import pytest
 
 import tensorpow.node.node as node_module
 from tensorpow.chain.blocks import Anchor
+from tensorpow.consensus.anchor_daa import ANCHOR_INITIAL_TARGET_LE
+from tensorpow.consensus.rewards import interval_subsidy_matoms, reward_pools
 from tensorpow.crypto.hash import HASH_LEN_BYTES
 from tensorpow.genesis import GENESIS_CHAIN_ID_TESTNET
 from tensorpow.node import TensorPowConfig, TensorPowNode
 from tensorpow.pow.challenge import GENESIS_PARENT_HASH, PowHeader
 from tensorpow.pow.kernel import FRUIT_TARGET_LE, Backend
-from tensorpow.state.utxo import EMPTY_UTXO_ROOT
+from tensorpow.state.utxo import EMPTY_UTXO_ROOT, TEMPLATE_PKH
+from tensorpow.tx.transaction import Output
 from tests.unit.test_node import (
     _anchor,
     _anchor_many,
@@ -60,13 +64,32 @@ def _phantom_anchor(
     parent_anchor: bytes,
     timestamp_ms: int,
     utxo_state_root: bytes = EMPTY_UTXO_ROOT,
+    anchor_reward_outputs: tuple[Output, ...] = (),
 ) -> Anchor:
     return _anchor(
         _phantom(seed),
         parent_anchor=parent_anchor,
         timestamp_ms=timestamp_ms,
         utxo_state_root=utxo_state_root,
+        anchor_reward_outputs=anchor_reward_outputs,
     )
+
+
+def _overclaim(
+    anchor_height: int,
+    minted_supply: int,
+    *,
+    anchor_target: bytes = ANCHOR_INITIAL_TARGET_LE,
+    fruit_count: int = 1,
+) -> Output:
+    """An anchor reward output one matom over the anchor pool at ``anchor_height``."""
+
+    _fruit_pool, anchor_pool = reward_pools(
+        fruit_count=fruit_count,
+        interval_subsidy=interval_subsidy_matoms(anchor_height, minted_supply),
+        anchor_target=anchor_target,
+    )
+    return Output(anchor_pool + 1, TEMPLATE_PKH, payload=bytes([0x77]) * HASH_LEN_BYTES)
 
 
 _WRONG_ROOT = bytes([0x01]) * HASH_LEN_BYTES
@@ -421,6 +444,171 @@ def test_held_child_with_wrong_root_is_dropped_when_its_parent_connects(
         assert node._pending_anchor_bytes == good_child.body_size_bytes()
         assert node.get_block(bad_child.block_hash()) is None
         assert node.get_block(bad_grandchild.block_hash()) is None
+    finally:
+        node.close()
+
+
+def test_anchor_reward_too_large_on_connected_parent_is_rejected_not_held(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(node_module, "MAX_PENDING_ANCHORS", 1)
+    genesis = _genesis_anchor()
+    # Right root, but the reward exceeds the anchor pool, which depends only on the
+    # parent's minted supply, the height, the target and the covered-fruit count.
+    overclaim = _phantom_anchor(
+        0x31,
+        parent_anchor=genesis.block_hash(),
+        timestamp_ms=2,
+        anchor_reward_outputs=(_overclaim(1, 0),),
+    )
+    node = _node(tmp_path / "node")
+    try:
+        assert node.process_anchor(genesis)
+        rejected = node.process_anchor(overclaim)
+        assert (rejected.accepted, rejected.pending, rejected.reason) == (
+            False,
+            False,
+            "anchor_reward_too_large",
+        )
+        assert _held(node) == []
+        assert node._pending_by_fruit == {}
+        assert node._pending_anchor_bytes == 0
+
+        # A valid waiting anchor fills the (one-slot) buffer; an equal-work overclaim
+        # must not evict it.
+        waiting = _phantom_anchor(0x32, parent_anchor=genesis.block_hash(), timestamp_ms=3)
+        assert node.process_anchor(waiting).pending
+        evictor = _phantom_anchor(
+            0x33,
+            parent_anchor=genesis.block_hash(),
+            timestamp_ms=4,
+            anchor_reward_outputs=(_overclaim(1, 0),),
+        )
+        refused = node.process_anchor(evictor)
+        assert refused.reason == "anchor_reward_too_large" and not refused.pending
+        assert _held(node) == [waiting.block_hash()]
+        assert set(node._pending_by_fruit) == {_phantom(0x32)}
+        assert node._pending_anchor_bytes == waiting.body_size_bytes()
+    finally:
+        node.close()
+
+
+def test_already_claimed_fruit_on_connected_parent_is_rejected_not_held(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(node_module, "MAX_PENDING_ANCHORS", 1)
+    genesis = _genesis_anchor()
+    fruit = _fruit((_coinbase_tx(96).to_bytes(),), latest_anchor=genesis.block_hash())
+    node = _node(tmp_path / "node")
+    try:
+        assert node.process_anchor(genesis)
+        assert node.process_fruit(fruit)
+        a1 = _anchor(fruit.block_hash(), parent_anchor=genesis.block_hash(), timestamp_ms=2)
+        assert node.process_anchor(a1)
+        a1_root = node.utxo_set.merkle_root()
+
+        # Right root; one covered fruit is missing, but the other's coinbase was already
+        # claimed by A1, which the parent's post-state records without any fruit body.
+        reclaim = _anchor_many(
+            (fruit.block_hash(), _phantom(0x34)),
+            parent_anchor=a1.block_hash(),
+            parent_candidate_hashes=(_phantom(0x34),),
+            timestamp_ms=3,
+            utxo_state_root=a1_root,
+        )
+        rejected = node.process_anchor(reclaim)
+        assert (rejected.accepted, rejected.pending, rejected.reason) == (
+            False,
+            False,
+            "fruit_coinbase_already_claimed",
+        )
+        assert _held(node) == []
+        assert node._pending_by_fruit == {}
+        assert node._pending_anchor_bytes == 0
+
+        # A valid waiting anchor fills the (one-slot) buffer; an equal-work re-claim
+        # must not evict it.
+        waiting = _phantom_anchor(
+            0x35, parent_anchor=a1.block_hash(), timestamp_ms=4, utxo_state_root=a1_root
+        )
+        assert node.process_anchor(waiting).pending
+        evictor = _anchor_many(
+            (fruit.block_hash(), _phantom(0x36)),
+            parent_anchor=a1.block_hash(),
+            parent_candidate_hashes=(_phantom(0x36),),
+            timestamp_ms=5,
+            utxo_state_root=a1_root,
+        )
+        refused = node.process_anchor(evictor)
+        assert refused.reason == "fruit_coinbase_already_claimed" and not refused.pending
+        assert _held(node) == [waiting.block_hash()]
+        assert set(node._pending_by_fruit) == {_phantom(0x35)}
+    finally:
+        node.close()
+
+
+def test_held_children_failing_reward_checks_are_dropped_when_parent_connects(
+    tmp_path: Path,
+) -> None:
+    genesis = _genesis_anchor()
+    fruit = _fruit((_coinbase_tx(97).to_bytes(),), latest_anchor=genesis.block_hash())
+    parent = _anchor(fruit.block_hash(), parent_anchor=genesis.block_hash(), timestamp_ms=2)
+    builder = _node(tmp_path / "builder")
+    try:
+        assert builder.process_anchor(genesis)
+        assert builder.process_fruit(fruit)
+        assert builder.process_anchor(parent)
+        parent_root = builder.utxo_set.merkle_root()
+        parent_state = builder._branch_state_view(parent.block_hash())
+        assert parent_state is not None
+        parent_minted = parent_state.minted_supply
+        # The DAA moves the target after genesis; the child's pool uses its own target.
+        child_height, child_target, _work = builder._anchor_position(
+            _phantom_anchor(0x37, parent_anchor=parent.block_hash(), timestamp_ms=3)
+        )
+        assert child_height == 2 and child_target is not None
+    finally:
+        builder.close()
+
+    # Every child still waits for its own (never-arriving) covered fruit when the
+    # parent connects, and all carry the right root: only the reward checks against the
+    # parent's post-state tell them apart.
+    overclaim_child = _phantom_anchor(
+        0x37,
+        parent_anchor=parent.block_hash(),
+        timestamp_ms=3,
+        utxo_state_root=parent_root,
+        anchor_reward_outputs=(_overclaim(2, parent_minted, anchor_target=child_target),),
+    )
+    overclaim_grandchild = _phantom_anchor(
+        0x38, parent_anchor=overclaim_child.block_hash(), timestamp_ms=4
+    )
+    reclaim_child = _anchor_many(
+        (fruit.block_hash(), _phantom(0x39)),
+        parent_anchor=parent.block_hash(),
+        parent_candidate_hashes=(_phantom(0x39),),
+        timestamp_ms=5,
+        utxo_state_root=parent_root,
+    )
+    good_child = _phantom_anchor(
+        0x3A, parent_anchor=parent.block_hash(), timestamp_ms=6, utxo_state_root=parent_root
+    )
+    node = _node(tmp_path / "node")
+    try:
+        assert node.process_anchor(genesis)
+        assert node.process_anchor(parent).pending
+        for anchor in (overclaim_child, overclaim_grandchild, reclaim_child, good_child):
+            assert node.process_anchor(anchor).pending
+        assert len(_held(node)) == 5
+
+        assert node.process_fruit(fruit)
+        assert node.get_block(parent.block_hash()) == parent.serialize()
+        assert _held(node) == [good_child.block_hash()]
+        assert node._pending_anchors[good_child.block_hash()].parent_state_checked
+        assert set(node._pending_by_fruit) == {_phantom(0x3A)}
+        assert node._pending_anchor_bytes == good_child.body_size_bytes()
     finally:
         node.close()
 

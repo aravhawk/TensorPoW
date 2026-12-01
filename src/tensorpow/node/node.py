@@ -151,8 +151,9 @@ class _PendingAnchor:
     body_bytes: int
     sequence: int
     missing_fruits: set[bytes]
-    # True once the header's parent-state commitments (``utxo_state_root``) were checked
-    # against the connected parent. False only while the parent itself is held.
+    # True once the fruit-independent parent-state checks (``utxo_state_root``, anchor
+    # reward pool, already-claimed coinbases) passed against the connected parent.
+    # False only while the parent itself is held.
     parent_state_checked: bool
 
 
@@ -677,8 +678,9 @@ class TensorPowNode:
 
         An anchor whose only unmet dependency is covered fruits this node has not stored
         yet (directly, or through a held parent anchor) is not rejected: once its PoW and
-        every check that does not need those fruits pass (including ``utxo_state_root``
-        against the parent's post-state whenever the parent is connected), it is held in
+        every check that does not need those fruits pass (including ``utxo_state_root``,
+        the anchor reward pool and already-claimed fruit coinbases against the parent's
+        post-state whenever the parent is connected), it is held in
         a bounded pending buffer (see ``MAX_PENDING_ANCHORS``) and the result has
         ``pending`` set. An anchor that fails those checks never enters the buffer.
         Each accepted fruit retries the held anchors that were waiting for it, so the
@@ -754,7 +756,7 @@ class TensorPowNode:
             # connected, its post-state is known and the commitments to it can be
             # checked now, so a bad anchor cannot occupy (or evict from) the buffer.
             if not parent_held:
-                parent_state_error = self._anchor_parent_state_error(anchor)
+                parent_state_error = self._anchor_parent_state_error(anchor, anchor_meta)
                 if parent_state_error is not None:
                     return NodeResult.reject(parent_state_error)
             return self._hold_pending_anchor(
@@ -851,12 +853,14 @@ class TensorPowNode:
             self._pending_by_fruit.setdefault(fruit_hash, set()).add(anchor_hash)
         return NodeResult.held("missing_covered_fruit", anchor_hash)
 
-    def _anchor_parent_state_error(self, anchor: Anchor) -> str | None:
-        """Check the header's commitments to its connected parent's post-state.
+    def _anchor_parent_state_error(self, anchor: Anchor, meta: _AnchorMeta) -> str | None:
+        """Run every check against the connected parent's post-state that needs no fruit.
 
-        ``utxo_state_root`` commits to the parent's UTXO set, which does not depend on
-        this anchor's covered fruits, so it can be checked before they arrive. Caller
-        holds the state lock and has checked that the parent anchor is connected.
+        ``utxo_state_root`` commits to the parent's UTXO set; the anchor reward pool and
+        the already-claimed fruit coinbases depend only on the parent's minted supply and
+        claimed set plus this anchor's height, target and covered-fruit IDs. None of them
+        depend on the covered fruit bodies, so they are checked before those arrive.
+        Caller holds the state lock and has checked that the parent anchor is connected.
         """
 
         parent_state = self._branch_state_view(anchor.header.parent_anchor)
@@ -864,7 +868,13 @@ class TensorPowNode:
             return "missing_anchor_parent"
         if anchor.header.utxo_state_root != parent_state.utxo_set.merkle_root():
             return "bad_utxo_state_root"
-        return None
+        return _anchor_reward_claim_error(
+            anchor,
+            anchor_height=meta.height,
+            anchor_target=meta.target,
+            minted_supply=parent_state.minted_supply,
+            claimed_fruits=parent_state.claimed_fruits,
+        )
 
     def _pending_ancestors(self, anchor_hash: bytes) -> set[bytes]:
         ancestors: set[bytes] = set()
@@ -929,7 +939,7 @@ class TensorPowNode:
             )
             if unchecked is not None:
                 held_entry = self._pending_anchors[unchecked]
-                if self._anchor_parent_state_error(held_entry.anchor) is None:
+                if self._anchor_parent_state_error(held_entry.anchor, held_entry.meta) is None:
                     held_entry.parent_state_checked = True
                 else:
                     self._drop_pending_anchor(unchecked)
@@ -1795,18 +1805,17 @@ class TensorPowNode:
         if not anchor.covered_fruit_hashes:
             return None, (), 0, ()
 
-        interval_subsidy = interval_subsidy_matoms(anchor_height, minted_supply)
-        _fruit_pool, anchor_pool = reward_pools(
-            fruit_count=len(anchor.covered_fruit_hashes),
-            interval_subsidy=interval_subsidy,
+        claim_error = _anchor_reward_claim_error(
+            anchor,
+            anchor_height=anchor_height,
             anchor_target=anchor_target,
+            minted_supply=minted_supply,
+            claimed_fruits=claimed_fruits,
         )
-        try:
-            anchor_reward_claim = _output_sum(anchor.anchor_reward_outputs)
-        except ValueError:
-            return "anchor_reward_too_large", (), 0, ()
-        if anchor_reward_claim > anchor_pool:
-            return "anchor_reward_too_large", (), 0, ()
+        if claim_error is not None:
+            return claim_error, (), 0, ()
+        interval_subsidy = interval_subsidy_matoms(anchor_height, minted_supply)
+        anchor_reward_claim = _output_sum(anchor.anchor_reward_outputs)
         metas: dict[bytes, _FruitMeta] = {}
         coinbases: dict[bytes, Transaction] = {}
         reward_keys: dict[bytes, bytes] = {}
@@ -1836,8 +1845,6 @@ class TensorPowNode:
         newly_claimed: list[bytes] = []
         minted_increment = anchor_reward_claim
         for fruit_hash in anchor.covered_fruit_hashes:
-            if fruit_hash in claimed_fruits:
-                return "fruit_coinbase_already_claimed", (), 0, ()
             meta = metas[fruit_hash]
             realized_tip_matoms = effective_tips.get(fruit_hash, 0)
             allowed_claim = assignments[fruit_hash] + realized_tip_matoms
@@ -2224,6 +2231,39 @@ def _utxo_from_anchor_output(
 
 def _default_pow_verifier(header: PowHeader, target: bytes, backend: Backend) -> bool:
     return verify_pow(header, target, backend=backend)
+
+
+def _anchor_reward_claim_error(
+    anchor: Anchor,
+    *,
+    anchor_height: int,
+    anchor_target: bytes,
+    minted_supply: int,
+    claimed_fruits: Mapping[bytes, int],
+) -> str | None:
+    """Reward checks that need only the parent post-state, never covered fruit bodies.
+
+    The anchor pool is a function of the parent's minted supply, this anchor's height
+    and target, and the covered-fruit *count*; the claimed set is keyed by covered-fruit
+    ID. Full validation and the pre-hold check both use this one implementation.
+    """
+
+    if not anchor.covered_fruit_hashes:
+        return None
+    _fruit_pool, anchor_pool = reward_pools(
+        fruit_count=len(anchor.covered_fruit_hashes),
+        interval_subsidy=interval_subsidy_matoms(anchor_height, minted_supply),
+        anchor_target=anchor_target,
+    )
+    try:
+        anchor_reward_claim = _output_sum(anchor.anchor_reward_outputs)
+    except ValueError:
+        return "anchor_reward_too_large"
+    if anchor_reward_claim > anchor_pool:
+        return "anchor_reward_too_large"
+    if any(fruit_hash in claimed_fruits for fruit_hash in anchor.covered_fruit_hashes):
+        return "fruit_coinbase_already_claimed"
+    return None
 
 
 def _tx_output_sum(tx: Transaction) -> int:
