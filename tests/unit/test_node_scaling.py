@@ -159,7 +159,6 @@ def test_block_enumeration_uses_kind_index_and_migrates_old_stores(
 
         monkeypatch.setattr(node_module.Fruit, "deserialize", counting)
         assert node._stored_fruit_hashes() == fruits
-        assert node._has_stored_fruits()
         assert decodes == []
         monkeypatch.undo()
 

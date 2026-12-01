@@ -468,6 +468,14 @@ class TensorPowNode:
         verification runs outside it, charged to ``peer_id`` and capped node-wide, so
         junk proofs cannot stall unrelated processing. State is re-validated under the
         lock before anything is applied.
+
+        Fruit validity is a function of the fruit and the committed data it names only
+        (its parents and the branch ending at its ``latest_anchor``), never of this
+        node's active tip or of which other fruits and anchors arrived first. Two honest
+        nodes that hold the fruit's dependencies therefore always agree on it, whatever
+        order they received blocks in. Spends are validated against the post-state of
+        the named latest anchor; the anchor that eventually covers the fruit re-applies
+        them against its own branch.
         """
 
         if not isinstance(fruit, Fruit):
@@ -494,16 +502,23 @@ class TensorPowNode:
             if precheck_error is not None:
                 return NodeResult.reject(precheck_error)
 
-            current_anchor_height = self._anchor_height()
-            covering_anchor_height = current_anchor_height + 1
-            fee_floor = self._fee_floor_for_shard(fruit.header.shard_id)
-            validation_view = _OverlayUTXOView(self.utxo_set)
+            # Branch state named by the fruit itself (read-only; never the active tip).
+            named_state = self._branch_state_view(fruit.header.latest_anchor)
+            if named_state is None:
+                return NodeResult.reject("missing_latest_anchor")
+            covering_anchor_height = named_state.height + 1
+            fee_floor = named_state.fee_floors.get(fruit.header.shard_id, 0)
+            validation_view = _OverlayUTXOView(named_state.utxo_set)
             tip_sum = 0
             for tx in txs[1:]:
+                if tx.tx_id() in named_state.confirmed_tx_ids:
+                    # Already applied on the named branch: inert here exactly as it is at
+                    # anchor application (a transaction is applied at most once).
+                    continue
                 result, tip_matoms, _fee_matoms = _apply_spend_tx(
                     validation_view,
                     tx,
-                    shard_tree=self.shard_tree,
+                    shard_tree=named_state.shard_tree,
                     required_shard_id=fruit.header.shard_id,
                     fee_floor_matoms_per_kb=fee_floor,
                     current_time_ms=fruit.header.timestamp_ms,
@@ -524,7 +539,7 @@ class TensorPowNode:
                 return NodeResult.reject("coinbase_too_large")
             pre_anchor_subsidy_limit = interval_subsidy_matoms(
                 covering_anchor_height,
-                self._minted_supply(),
+                named_state.minted_supply,
             )
             if coinbase_claim > pre_anchor_subsidy_limit + tip_sum:
                 return NodeResult.reject("coinbase_too_large")
@@ -763,7 +778,11 @@ class TensorPowNode:
 
         selected_parent = fruit.header.parent_selected
         if selected_parent == GENESIS_PARENT_HASH:
-            if self._has_stored_fruits():
+            # A first (root) fruit is valid only while the named anchor branch has covered
+            # no fruit yet, i.e. commits an empty candidate list. This depends on committed
+            # data only, so competing first fruits are judged identically by every node in
+            # any receipt order; GHOSTDAG and the anchor chain then choose between them.
+            if parent_candidates:
                 return "genesis_fruit_parent_not_first", ()
         elif self._load_fruit(selected_parent) is None:
             return "missing_fruit_parent", ()
@@ -909,6 +928,19 @@ class TensorPowNode:
         if pending:
             self._cache_branch_state(tip_hash, state)
         return state
+
+    def _branch_state_view(self, tip_hash: bytes) -> _AnchorBranchState | None:
+        """Return the post-state of ``tip_hash`` for read-only use.
+
+        Unlike ``_rebuild_anchor_branch_state`` this does not copy a cached state, so
+        callers MUST NOT mutate the result (wrap its UTXO set in ``_OverlayUTXOView``).
+        """
+
+        cached = self._branch_state_cache.get(tip_hash)
+        if cached is not None:
+            self._branch_state_cache.move_to_end(tip_hash)
+            return cached
+        return self._rebuild_anchor_branch_state(tip_hash)
 
     def _cache_branch_state(self, anchor_hash: bytes, state: _AnchorBranchState) -> None:
         self._branch_state_cache[anchor_hash] = state.copy()
@@ -1091,9 +1123,6 @@ class TensorPowNode:
             timestamps.append(fruit.header.timestamp_ms)
             current_hash = fruit.header.parent_selected
         return tuple(timestamps)
-
-    def _has_stored_fruits(self) -> bool:
-        return next(self.store.items_with_prefix(COLUMN_DAG, FRUIT_KIND_PREFIX), None) is not None
 
     def _has_kind(self, prefix: bytes, block_hash: bytes) -> bool:
         """Return whether ``block_hash`` is tagged as this kind in the explicit index.
@@ -1577,9 +1606,6 @@ class TensorPowNode:
             floors[int.from_bytes(key, "little")] = int.from_bytes(value, "little")
         return floors
 
-    def _fee_floor_for_shard(self, shard_id: int) -> int:
-        return self._stored_fee_floors().get(shard_id, 0)
-
     def _fruit_meta(self, fruit_hash: bytes) -> _FruitMeta | None:
         return _decode_fruit_meta(self.store.get(COLUMN_DAG, _fruit_meta_key(fruit_hash)))
 
@@ -1623,9 +1649,6 @@ class TensorPowNode:
 
     def _anchor_height(self) -> int:
         return _decode_u64_or_zero(self.store.get(COLUMN_DAG, ANCHOR_HEIGHT_KEY))
-
-    def _minted_supply(self) -> int:
-        return _decode_u64_or_zero(self.store.get(COLUMN_DAG, MINTED_SUPPLY_KEY))
 
     def sync_from(self, other: TensorPowNode) -> None:
         """Synchronize local storage from another node."""

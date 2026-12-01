@@ -34,6 +34,12 @@ other rules. Operators must move such data dirs aside and resync.
 - Anchor reward outputs mature like coinbase outputs (section 16).
 - Ed25519 edge-case acceptance is explicit (section 2).
 - Gossip topics are chain-scoped and payload ceilings are lower (section 13).
+- Fruit validity depends only on the fruit and the committed data it names: spends
+  are validated against the post-state of the fruit's `latest_anchor` branch (not a
+  node's active tip), transactions already applied on that branch are inert, and a
+  genesis-parent (root) fruit is valid only while its `latest_anchor` commits an
+  empty parent-candidate list. Honest nodes reach the same verdict in any receipt
+  order (sections 3 and 10).
 
 ---
 
@@ -267,7 +273,7 @@ Fruit header byte layout:
 |---|---:|---:|---|
 | `version` | `uint16` | `U16_BYTES` | MUST equal `FORMAT_EPOCH`. |
 | `sig_type_supported` | `uint16` bitmask | `U16_BYTES` | MUST include `SIG_TYPE_ED25519_BIT`. Unknown active bits invalid. |
-| `parent_selected` | hash | `HASH_LEN_BYTES` | MUST reference a known fruit or equal `GENESIS_PARENT_HASH` only for genesis. |
+| `parent_selected` | hash | `HASH_LEN_BYTES` | MUST reference a known fruit, or equal `GENESIS_PARENT_HASH` only when the `latest_anchor` body has an empty parent-candidate list. |
 | `parent_bitmap_len` | `uint16` | `U16_BYTES` | MUST be `<= PARENT_BITMAP_MAX_BYTES`. |
 | `parent_bitmap` | bytes | `parent_bitmap_len` | Additional parents over the latest-anchor candidate window. |
 | `latest_anchor` | hash | `HASH_LEN_BYTES` | MUST reference the latest known anchor chosen by the miner. |
@@ -308,6 +314,24 @@ other transactions MUST be valid non-coinbase transactions assigned to the
 fruit's `shard_id`. `tx_merkle_root` is the Merkle root of transaction witness IDs (`wtx_id`) in
 body order. Empty transaction bodies are invalid because the coinbase is
 mandatory.
+
+Fruit validity MUST be a function of the fruit and the committed data it names
+only, never of the validating node's active anchor tip or of which other blocks it
+has received. Non-coinbase transactions are validated, in body order, against the
+post-state of the anchor branch ending at `latest_anchor`: its UTXO set, shard
+tree and fee floors, with lock and maturity checks at that anchor's height plus
+one and the fruit's `timestamp_ms`. A transaction whose `tx_id` was already
+applied on that branch is inert, as at anchor application (section 10). The
+coinbase claim is bounded by the interval subsidy at that height, from that
+branch's minted supply, plus the tips of the fruit's own transactions. The anchor
+that covers the fruit re-applies its transactions against its own parent
+post-state. A missing dependency (`latest_anchor` or a parent) is a temporary
+condition: the same fruit is valid once the dependency is known.
+
+A fruit MAY use `GENESIS_PARENT_HASH` as `parent_selected` only when the body of
+its `latest_anchor` has an empty parent-candidate list, i.e. no fruit is covered
+on that anchor branch yet. Several such root fruits can coexist; GHOSTDAG and the
+anchor chain order them.
 
 `MAX_FRUIT_PAYLOAD_BYTES` is evaluated over the serialized non-header fruit
 payload: `tx_count_u16_le || repeated(tx_len_u16_le || tx_bytes)`. It excludes

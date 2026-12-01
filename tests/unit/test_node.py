@@ -732,7 +732,16 @@ def test_spend_of_coinbase_cannot_be_replayed_after_identical_coinbase(
             timestamp_ms=7,
             nonce=63,
         )
-        assert node.process_fruit(replay).reason == "missing_input"
+        # The replayed spend is already confirmed on the named branch, so it is inert at
+        # fruit admission exactly as at anchor application: the victim is paid once.
+        assert node.process_fruit(replay).accepted
+        replay_anchor = _canonical_anchor(
+            node,
+            (replay.block_hash(),),
+            parent_anchor=recreated_anchor.block_hash(),
+            timestamp_ms=8,
+        )
+        assert node.process_anchor(replay_anchor).accepted
         assert len(node.utxo_set.by_owner(victim.pubkey_hash())) == 1
     finally:
         node.close()
@@ -1630,3 +1639,115 @@ def test_data_dir_from_other_consensus_rules_is_refused(tmp_path: Path) -> None:
     other_store.close()
     with pytest.raises(node_module.IncompatibleDataDirError, match="rules 1"):
         _node(tmp_path / "other")
+
+
+def test_fruit_spend_is_validated_against_its_named_latest_anchor(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A spend invalid on the active tip but valid on the fruit's named branch is admitted.
+
+    Fruit admission used to read the receiver's active UTXOs, so a competing branch's
+    spend was rejected before its anchor could ever compete.
+    """
+
+    monkeypatch.setattr(rewards_module, "COINBASE_MATURITY_ANCHORS", 1)
+    payer = Wallet.recover("81" * 32)
+    payee_active = Wallet.recover("82" * 32)
+    payee_side = Wallet.recover("83" * 32)
+    node = _node(tmp_path / "node")
+    genesis = _genesis_anchor()
+    try:
+        assert node.process_anchor(genesis)
+        funding = Transaction.coinbase((Output(10_000, TEMPLATE_PKH, payload=payer.pubkey_hash()),))
+        f0 = _fruit((funding.to_bytes(),), latest_anchor=genesis.block_hash(), nonce=90)
+        assert node.process_fruit(f0)
+        a1 = _canonical_anchor(
+            node, (f0.block_hash(),), parent_anchor=genesis.block_hash(), timestamp_ms=2
+        )
+        assert node.process_anchor(a1)
+        (coin,) = node.utxo_set.by_owner(payer.pubkey_hash())
+
+        def spend_to(recipient: Wallet) -> Transaction:
+            return payer.create_signed_transaction(
+                utxos=(coin,),
+                recipient_address=recipient.address,
+                amount_matoms=9_000,
+                fee_matoms=1_000,
+                current_height=coin.lockheight,
+            )
+
+        # Active branch: a1 -> a2 (spends the coin to payee_active) -> a3.
+        f1 = _fruit(
+            (_coinbase_tx(91).to_bytes(), spend_to(payee_active).to_bytes()),
+            latest_anchor=a1.block_hash(),
+            parent_selected=f0.block_hash(),
+            timestamp_ms=3,
+            nonce=91,
+        )
+        assert node.process_fruit(f1)
+        a2 = _canonical_anchor(
+            node, (f1.block_hash(),), parent_anchor=a1.block_hash(), timestamp_ms=4
+        )
+        assert node.process_anchor(a2)
+        f2 = _fruit(
+            (_coinbase_tx(92).to_bytes(),),
+            latest_anchor=a2.block_hash(),
+            parent_selected=f1.block_hash(),
+            timestamp_ms=5,
+            nonce=92,
+        )
+        assert node.process_fruit(f2)
+        a3 = _canonical_anchor(
+            node, (f2.block_hash(),), parent_anchor=a2.block_hash(), timestamp_ms=6
+        )
+        assert node.process_anchor(a3)
+
+        # Competing branch from a1 that has not spent the coin.
+        side = _fruit(
+            (_coinbase_tx(93).to_bytes(),),
+            latest_anchor=a1.block_hash(),
+            parent_selected=f0.block_hash(),
+            timestamp_ms=7,
+            nonce=93,
+        )
+        assert node.process_fruit(side)
+        b2 = _canonical_anchor(
+            node, (side.block_hash(),), parent_anchor=a1.block_hash(), timestamp_ms=8
+        )
+        assert node.process_anchor(b2)
+        assert node.store.get(node_module.COLUMN_DAG, node_module.ANCHOR_TIP_KEY) == a3.block_hash()
+        assert node.utxo_set.get(coin.outpoint) is None  # spent on the active tip
+
+        double_spend = spend_to(payee_side)
+        side_spend = _fruit(
+            (_coinbase_tx(94).to_bytes(), double_spend.to_bytes()),
+            latest_anchor=b2.block_hash(),
+            parent_selected=side.block_hash(),
+            timestamp_ms=9,
+            nonce=94,
+        )
+        assert node.process_fruit(side_spend).accepted
+        b3 = _canonical_anchor(
+            node, (side_spend.block_hash(),), parent_anchor=b2.block_hash(), timestamp_ms=10
+        )
+        assert node.process_anchor(b3).accepted
+        side_more = _fruit(
+            (_coinbase_tx(95).to_bytes(),),
+            latest_anchor=b3.block_hash(),
+            parent_selected=side_spend.block_hash(),
+            timestamp_ms=11,
+            nonce=95,
+        )
+        assert node.process_fruit(side_more).accepted
+        b4 = _canonical_anchor(
+            node, (side_more.block_hash(),), parent_anchor=b3.block_hash(), timestamp_ms=12
+        )
+        assert node.process_anchor(b4).accepted
+
+        # The side branch now has more work and becomes active with its own spend.
+        assert node.store.get(node_module.COLUMN_DAG, node_module.ANCHOR_TIP_KEY) == b4.block_hash()
+        assert len(node.utxo_set.by_owner(payee_side.pubkey_hash())) == 1
+        assert node.utxo_set.by_owner(payee_active.pubkey_hash()) == ()
+    finally:
+        node.close()

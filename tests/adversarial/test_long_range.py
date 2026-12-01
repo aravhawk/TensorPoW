@@ -17,6 +17,7 @@ from tests.adversarial._helpers import (
     ADVERSARY_FRUIT_WORK,
     ADVERSARY_REORG_COMPUTE_PCT_LIMIT,
     HONEST_FRUIT_WORK,
+    anchor,
     coinbase_tx,
     fruit,
     genesis_anchor,
@@ -67,7 +68,16 @@ def test_late_alternate_history_cannot_replace_economic_fruit() -> None:
     assert finality_tier(dag, protected_fruit, merge_tip, DYNAMIC_K_MIN) is FinalityTier.ECONOMIC
 
 
-def test_node_rejects_late_genesis_parent_alternate_history(tmp_path: Path) -> None:
+def test_node_judges_genesis_parent_fruits_from_committed_data(tmp_path: Path) -> None:
+    """A root (genesis-parent) fruit is valid only while its named anchor covers nothing.
+
+    The rule used to be "no fruit stored locally yet", which made the verdict depend on
+    receipt order (see tests/unit/test_node_arrival_order.py). A late alternate history
+    that names the genesis anchor is now a competing root the anchor chain and GHOSTDAG
+    order (and outweigh); one that names an anchor which already covers fruits is invalid
+    on every node.
+    """
+
     genesis = genesis_anchor()
     node = TensorPowNode(
         TensorPowConfig(
@@ -84,17 +94,37 @@ def test_node_rejects_late_genesis_parent_alternate_history(tmp_path: Path) -> N
             parent_selected=GENESIS_PARENT_HASH,
             latest_anchor=genesis.block_hash(),
         )
+        honest_anchor = anchor(
+            covered_fruit_hashes=(honest.block_hash(),),
+            parent_anchor=genesis.block_hash(),
+            timestamp_ms=3,
+            nonce=43,
+        )
         late_alternate = fruit(
             (coinbase_tx(42).to_bytes(),),
             nonce=42,
             timestamp_ms=1_000,
+            parent_selected=GENESIS_PARENT_HASH,
+            latest_anchor=honest_anchor.block_hash(),
+        )
+        competing_root = fruit(
+            (coinbase_tx(44).to_bytes(),),
+            nonce=44,
+            timestamp_ms=1_001,
             parent_selected=GENESIS_PARENT_HASH,
             latest_anchor=genesis.block_hash(),
         )
 
         assert node.process_anchor(genesis)
         assert node.process_fruit(honest)
+        assert node.process_anchor(honest_anchor)
         assert node.process_fruit(late_alternate).reason == "genesis_fruit_parent_not_first"
         assert node.get_block(late_alternate.block_hash()) is None
+        # Naming the genesis anchor keeps a root fruit valid regardless of local state;
+        # it cannot displace the covered honest fruit from the anchor chain.
+        assert node.process_fruit(competing_root).accepted
+        state = node._rebuild_anchor_branch_state(honest_anchor.block_hash())
+        assert state is not None
+        assert state.covered_closure == {honest.block_hash()}
     finally:
         node.close()
