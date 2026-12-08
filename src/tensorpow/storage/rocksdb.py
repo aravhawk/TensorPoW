@@ -16,7 +16,7 @@ from tensorpow.chain.headers import AnchorHeader, FruitHeader
 from tensorpow.chain.merkle import require_hash
 from tensorpow.mempool.shard_tree import ShardTree
 from tensorpow.state.utxo import UTXO, Outpoint
-from tensorpow.tx.transaction import Transaction
+from tensorpow.tx.transaction import Transaction, TxDecodeError
 
 StorageColumn = Literal[
     "headers",
@@ -340,7 +340,14 @@ class RocksDBStore:
     def mempool_txs(self) -> Iterator[Transaction]:
         """Iterate over persisted mempool transactions in tx-id order."""
 
-        return (Transaction.from_bytes(value) for _, value in self.items(COLUMN_MEMPOOL))
+        for key, value in self.items(COLUMN_MEMPOOL):
+            try:
+                tx = Transaction.from_bytes(value)
+            except (TypeError, ValueError, TxDecodeError) as error:
+                raise StorageError("stored mempool transaction is corrupt") from error
+            if tx.tx_id() != key:
+                raise StorageError("stored mempool transaction key does not match tx id")
+            yield tx
 
     def put_shard_tree(self, tree: ShardTree) -> None:
         """Persist current shard tree state."""
