@@ -858,6 +858,8 @@ class _RpcHttpHandler(BaseHTTPRequestHandler):
 
         content_length = self.headers.get("Content-Length")
         if content_length is None:
+            # Any body (e.g. chunked) is left unread, so the connection cannot be reused.
+            self.close_connection = True
             self._send_json({"error": "content length required"}, status=HTTPStatus.LENGTH_REQUIRED)
             return
         try:

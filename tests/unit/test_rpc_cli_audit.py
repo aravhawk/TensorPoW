@@ -521,6 +521,27 @@ def test_rejected_post_body_is_never_parsed_as_a_second_request(
     assert b'"result"' not in data
 
 
+def test_post_without_content_length_never_runs_trailing_bytes_as_a_request() -> None:
+    """A 411 leaves any body unread, so the connection must not be reused."""
+
+    smuggled_body = b'{"jsonrpc":"2.0","id":7,"method":"getshardtree"}'
+    smuggled = (
+        b"POST /rpc HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+        b"Content-Length: " + str(len(smuggled_body)).encode() + b"\r\n\r\n" + smuggled_body
+    )
+    outer = (
+        b"POST /rpc HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+        b"Transfer-Encoding: chunked\r\n\r\n"
+    )
+
+    with _running_http_server(request_timeout_seconds=1.0) as port:
+        data = _raw_exchange(port, outer + smuggled)
+
+    assert data.startswith(b"HTTP/1.1 411")
+    assert data.count(b"HTTP/1.1 ") == 1
+    assert b'"result"' not in data
+
+
 def test_valid_post_keeps_the_connection_usable_for_a_second_request() -> None:
     body = b'{"jsonrpc":"2.0","id":7,"method":"getshardtree"}'
     request = (
