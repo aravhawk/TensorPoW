@@ -173,3 +173,31 @@ def test_subscriptions_are_capped_per_client() -> None:
     with pytest.raises(JsonRpcError, match="Per-client"):
         hub.subscribe("t", owner="a")
     hub.subscribe("t", owner="b")
+
+
+def _raw_post_status(port: int, content_length: str) -> int:
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+        sock.sendall(
+            (
+                "POST /rpc HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{port}\r\n"
+                "Content-Type: application/json\r\n"
+                f"Content-Length: {content_length}\r\n"
+                "Connection: close\r\n"
+                "\r\n"
+            ).encode("ascii")
+            + BODY
+        )
+        response = _recv_until(sock, b"\r\n\r\n")
+    return int(response.split(maxsplit=2)[1])
+
+
+@pytest.mark.parametrize("content_length", ["-1", "+5", "-0", "1_0", "0x10", ""])
+def test_malformed_content_length_is_a_bad_request(content_length: str) -> None:
+    with _server() as (_httpd, port):
+        assert _raw_post_status(port, content_length) == 400
+
+
+def test_exact_content_length_is_accepted() -> None:
+    with _server() as (_httpd, port):
+        assert _raw_post_status(port, str(len(BODY))) == 200
