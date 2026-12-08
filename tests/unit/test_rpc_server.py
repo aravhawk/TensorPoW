@@ -527,3 +527,22 @@ def _utxo_json(utxo: UTXO) -> dict[str, object]:
         "lockheight": utxo.lockheight,
         "payload": utxo.payload.hex(),
     }
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "[" + "1" * 5_000 + "]",  # int past sys.int_max_str_digits: plain ValueError
+        "[" * 100_000 + "]" * 100_000,  # nesting past the recursion limit: RecursionError
+    ],
+    ids=["huge-int", "deep-nesting"],
+)
+def test_json_beyond_decoder_limits_returns_parse_error(payload: str) -> None:
+    server = JsonRpcServer(InMemoryRpcBackend())
+
+    raw = server.handle_json(payload)
+
+    assert raw is not None
+    response = json.loads(raw)
+    assert response["id"] is None
+    assert response["error"]["code"] == PARSE_ERROR

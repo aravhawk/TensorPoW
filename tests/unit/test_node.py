@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from pathlib import Path
 
 import pytest
@@ -37,6 +38,7 @@ from tensorpow.node import TensorPowConfig, TensorPowNode, write_default_config
 from tensorpow.pow.challenge import FORMAT_EPOCH, GENESIS_PARENT_HASH, pow_preimage
 from tensorpow.pow.kernel import FRUIT_TARGET_LE
 from tensorpow.pow.verify import verify_pow
+from tensorpow.rpc.server import NodeRpcAdapter
 from tensorpow.state.utxo import EMPTY_UTXO_ROOT, MAX_SUPPLY_MATOMS, TEMPLATE_PKH, UTXO, Outpoint
 from tensorpow.storage import COLUMN_MEMPOOL
 from tensorpow.tx.transaction import Output, Transaction
@@ -1900,3 +1902,46 @@ def test_fresh_store_is_stamped_with_current_rules_version(tmp_path: Path) -> No
     finally:
         store.close()
     _node(tmp_path / "fresh").close()
+
+
+def test_rpc_spendability_matches_mempool_admission(tmp_path: Path) -> None:
+    node = _node(tmp_path / "node")
+    try:
+        before_ms = time.time_ns() // 1_000_000
+        lock_height = node.current_height()
+        assert lock_height == node._anchor_height() + 1
+        assert node.current_time_ms() >= before_ms
+
+        owner = b"\x07" * HASH_LEN_BYTES
+        matured_at_next_anchor = UTXO(
+            outpoint=Outpoint(b"\x01" * HASH_LEN_BYTES, 0),
+            amount_matoms=100,
+            template_id=TEMPLATE_PKH,
+            owner_pubkey_hash=owner,
+            lockheight=lock_height,
+        )
+        expired_time_lock = UTXO(
+            outpoint=Outpoint(b"\x02" * HASH_LEN_BYTES, 0),
+            amount_matoms=200,
+            template_id=TEMPLATE_PKH,
+            owner_pubkey_hash=owner,
+            locktime_ms=before_ms,
+        )
+        still_immature = UTXO(
+            outpoint=Outpoint(b"\x03" * HASH_LEN_BYTES, 0),
+            amount_matoms=400,
+            template_id=TEMPLATE_PKH,
+            owner_pubkey_hash=owner,
+            lockheight=lock_height + 1,
+        )
+        for utxo in (matured_at_next_anchor, expired_time_lock, still_immature):
+            node.utxo_set.add(utxo)
+
+        balance = NodeRpcAdapter(node).getbalance(owner, "addr")
+
+        # sendrawtx (process_raw_tx) admits spends of the first two right now, so the
+        # balance must count them; the third matures one anchor later.
+        assert balance["balance_matoms"] == 300
+        assert balance["utxo_count"] == 2
+    finally:
+        node.close()

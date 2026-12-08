@@ -17,7 +17,6 @@ from email.message import Message
 from hashlib import sha1
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from json import JSONDecodeError
 from math import isfinite
 from secrets import token_hex
 from threading import BoundedSemaphore, Lock
@@ -538,7 +537,10 @@ class JsonRpcServer:
 
         try:
             message = cast(object, json.loads(text))
-        except JSONDecodeError:
+        except (ValueError, RecursionError):
+            # JSONDecodeError is a ValueError; json.loads also raises a plain ValueError
+            # for integers past the int-to-str digit limit and RecursionError for deep
+            # nesting. All of them are malformed input, not server faults.
             response = _error_response(None, PARSE_ERROR, "Parse error")
             return _json_response_bytes(response)
 

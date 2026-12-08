@@ -1916,6 +1916,20 @@ class TensorPowNode:
 
         return self._anchor_height() + 1
 
+    def current_time_ms(self) -> int:
+        """Wall-clock time that mempool admission checks ``locktime_ms`` against."""
+
+        return _now_ms()
+
+    def current_height(self) -> int:
+        """Lock height that mempool admission checks ``lockheight`` against.
+
+        This is the next anchor height (see ``_mempool_lock_height``), so RPC balance
+        queries report an output as spendable exactly when ``sendrawtx`` accepts it.
+        """
+
+        return self._mempool_lock_height()
+
     def _stored_fee_floors(self) -> dict[int, int]:
         floors: dict[int, int] = {}
         for key, value in self.store.items(COLUMN_FEE_FLOORS):
