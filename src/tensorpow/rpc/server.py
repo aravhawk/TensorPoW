@@ -538,7 +538,8 @@ class JsonRpcServer:
 
         try:
             message = cast(object, json.loads(text))
-        except JSONDecodeError:
+        except (JSONDecodeError, ValueError, RecursionError):
+            # ValueError: oversized integer literal; RecursionError: excessive nesting.
             response = _error_response(None, PARSE_ERROR, "Parse error")
             return _json_response_bytes(response)
 
@@ -840,6 +841,8 @@ class _RpcHttpHandler(BaseHTTPRequestHandler):
         """Serve JSON-RPC requests on ``/`` and ``/rpc``."""
 
         if self.path not in ("/", "/rpc"):
+            # The body is left unread, so the connection cannot be reused.
+            self.close_connection = True
             self._send_json({"error": "not found"}, status=HTTPStatus.NOT_FOUND)
             return
         if self._reject_if_forbidden(cast(RpcHttpServer, self.server)):
@@ -860,10 +863,12 @@ class _RpcHttpHandler(BaseHTTPRequestHandler):
         try:
             length = int(content_length)
         except ValueError:
+            self.close_connection = True
             self._send_json({"error": "invalid content length"}, status=HTTPStatus.BAD_REQUEST)
             return
         rpc_http_server = cast(RpcHttpServer, self.server)
         if length < 0 or length > rpc_http_server.max_body_bytes:
+            self.close_connection = True
             self._send_json(
                 {"error": "request body too large"},
                 status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
