@@ -14,6 +14,7 @@ from tensorpow.rpc.server import (
     INVALID_PARAMS,
     INVALID_REQUEST,
     MAX_GETUTXOS_LIMIT,
+    MAX_HTTP_BODY_BYTES,
     MAX_JSON_RPC_BATCH_SIZE,
     METHOD_NOT_FOUND,
     PARSE_ERROR,
@@ -174,6 +175,10 @@ def test_malformed_requests_return_clean_json_rpc_errors() -> None:
     server = JsonRpcServer(InMemoryRpcBackend())
 
     assert _error_code(_handle(server, "{")) == PARSE_ERROR
+    assert _error_code(_handle(server, b"\xff\xfe{}")) == PARSE_ERROR
+    deeply_nested = b"[" * 200_000 + b"]" * 200_000
+    assert len(deeply_nested) < MAX_HTTP_BODY_BYTES
+    assert _error_code(_handle(server, deeply_nested)) == PARSE_ERROR
     assert _error_code(_handle(server, [])) == INVALID_REQUEST
     assert _error_code(_handle(server, {"jsonrpc": "2.0", "method": 1})) == INVALID_REQUEST
     assert (
