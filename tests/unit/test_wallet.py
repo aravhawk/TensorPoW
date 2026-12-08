@@ -17,7 +17,9 @@ from tensorpow.wallet import (
     SCRYPT_MAX_R,
     Wallet,
     WalletError,
+    load_utxos_json,
     load_wallet,
+    read_keystore_metadata,
     recover_wallet,
     utxos_to_json,
 )
@@ -292,3 +294,37 @@ def test_wallet_signature_is_invalid_when_given_a_lying_utxo_amount() -> None:
     )
     with pytest.raises(WalletError, match="match the transaction inputs"):
         wallet.sign_transaction(tx.without_witnesses(), (_owned_utxo(wallet, 100, 1),))
+
+
+@pytest.mark.parametrize(
+    "contents",
+    [
+        pytest.param(b'\xff\xfe{"format":1}', id="invalid-utf8"),
+        pytest.param(b"[" * 200_000 + b"]" * 200_000, id="deeply-nested"),
+        pytest.param(b"", id="empty"),
+        pytest.param(b"[]", id="not-an-object"),
+    ],
+)
+def test_corrupt_keystore_file_raises_wallet_error(tmp_path: Path, contents: bytes) -> None:
+    path = tmp_path / "wallet.json"
+    path.write_bytes(contents)
+
+    with pytest.raises(WalletError):
+        read_keystore_metadata(path)
+    with pytest.raises(WalletError):
+        load_wallet(path, "password")
+
+
+@pytest.mark.parametrize(
+    "contents",
+    [
+        pytest.param(b"\xc3\x28[]", id="invalid-utf8"),
+        pytest.param(b"[" * 200_000 + b"]" * 200_000, id="deeply-nested"),
+    ],
+)
+def test_corrupt_utxo_json_raises_wallet_error(tmp_path: Path, contents: bytes) -> None:
+    path = tmp_path / "utxos.json"
+    path.write_bytes(contents)
+
+    with pytest.raises(WalletError):
+        load_utxos_json(path)

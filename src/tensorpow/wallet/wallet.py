@@ -566,10 +566,7 @@ def utxo_from_json(value: Mapping[str, object]) -> UTXO:
 def load_utxos_json(path: str | Path) -> tuple[UTXO, ...]:
     """Load a deterministic list of UTXOs from a JSON file."""
 
-    try:
-        raw = json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise WalletError(f"failed to read UTXO JSON: {exc}") from exc
+    raw = _read_json_file(path, "UTXO JSON")
     if not isinstance(raw, list):
         raise WalletError("UTXO JSON must contain a list")
     return tuple(utxo_from_json(cast(Mapping[str, object], item)) for item in raw)
@@ -607,18 +604,27 @@ def _metadata_from_keystore(document: Mapping[str, object]) -> WalletMetadata:
 def _parse_plaintext(plaintext: bytes) -> Mapping[str, object]:
     try:
         raw = json.loads(plaintext.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
         raise WalletError("keystore plaintext is malformed") from exc
     if not isinstance(raw, Mapping):
         raise WalletError("keystore plaintext must be an object")
     return cast(Mapping[str, object], raw)
 
 
-def _load_json_mapping(path: str | Path) -> Mapping[str, object]:
+def _read_json_file(path: str | Path, label: str) -> object:
+    # UnicodeDecodeError (invalid UTF-8) and RecursionError (pathologically
+    # nested arrays/objects) are not OSError/JSONDecodeError, so catch them
+    # explicitly to keep corrupt files on the WalletError path.
     try:
-        raw = json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise WalletError(f"failed to read wallet keystore: {exc}") from exc
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise WalletError(f"failed to read {label}: {exc}") from exc
+    except RecursionError as exc:
+        raise WalletError(f"failed to read {label}: JSON nesting too deep") from exc
+
+
+def _load_json_mapping(path: str | Path) -> Mapping[str, object]:
+    raw = _read_json_file(path, "wallet keystore")
     if not isinstance(raw, Mapping):
         raise WalletError("wallet keystore must be a JSON object")
     return cast(Mapping[str, object], raw)
