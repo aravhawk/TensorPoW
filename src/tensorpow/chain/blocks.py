@@ -232,8 +232,7 @@ class Anchor:
         candidates = tuple(reader.bytes(HASH_LEN_BYTES) for _ in range(reader.u32()))
         shard_tree_bytes = reader.bytes(reader.u32())
         fee_floor_entries = tuple(
-            FeeFloorEntry(shard_id=reader.u32(), floor_matoms_per_kb=reader.u64())
-            for _ in range(reader.u32())
+            _decode_fee_floor_entry(reader.u32(), reader.u64()) for _ in range(reader.u32())
         )
         anchor_reward_outputs = tuple(
             _decode_anchor_reward_output(reader.bytes(reader.u16())) for _ in range(reader.u16())
@@ -369,6 +368,13 @@ def _validate_genesis_empty_state(
         raise ValueError("genesis anchor must use canonical root shard tree")
     if fee_floor_entries != (FeeFloorEntry(ROOT_SHARD_ID, _GENESIS_ROOT_FEE_FLOOR_MATOMS_PER_KB),):
         raise ValueError("genesis anchor must use zero root-shard fee floor")
+
+
+def _decode_fee_floor_entry(shard_id: int, floor_matoms_per_kb: int) -> FeeFloorEntry:
+    try:
+        return FeeFloorEntry(shard_id=shard_id, floor_matoms_per_kb=floor_matoms_per_kb)
+    except (TypeError, ValueError) as exc:
+        raise BlockDecodeError(str(exc)) from exc
 
 
 def _decode_anchor_reward_output(data: bytes) -> Output:
