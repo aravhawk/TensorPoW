@@ -538,9 +538,7 @@ class JsonRpcServer:
 
         try:
             message = cast(object, json.loads(text))
-        except (JSONDecodeError, RecursionError):
-            # RecursionError: deeply nested arrays/objects fit well within
-            # MAX_HTTP_BODY_BYTES but exhaust the decoder's recursion limit.
+        except JSONDecodeError:
             response = _error_response(None, PARSE_ERROR, "Parse error")
             return _json_response_bytes(response)
 

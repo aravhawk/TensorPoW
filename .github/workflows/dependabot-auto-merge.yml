@@ -1,0 +1,60 @@
+name: Dependabot auto-merge
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+  # A maintainer may approve the bot's head long after the PR was opened.
+  workflow_run:
+    workflows: ["Approved PR CI"]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  merge:
+    permissions:
+      contents: write
+      pull-requests: write
+      checks: read
+      statuses: read
+      actions: read
+    if: >-
+      (github.event_name == 'pull_request_target' &&
+       github.actor == 'dependabot[bot]' &&
+       github.event.pull_request.user.login == 'dependabot[bot]' &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       !github.event.pull_request.draft) ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # Never check out or execute the PR branch with this token.
+      - name: Merge only the Dependabot head that passed full CI
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == workflow_run ]]; then
+            # Approval CI runs on main. Its status URL identifies the tested PR head.
+            prs=$(gh pr list -R "$GITHUB_REPOSITORY" --base main --author app/dependabot \
+              --json url,headRefOid,statusCheckRollup)
+            match=$(jq -r --arg run "$RUN_URL" '.[] | select(any(.statusCheckRollup[];
+              .context == "approved-pr-ci" and .targetUrl == $run and .state == "SUCCESS"))
+              | [.url, .headRefOid] | @tsv' <<<"$prs")
+            [[ -n "$match" ]] || exit 0
+            read -r PR_URL HEAD_SHA <<<"$match"
+          fi
+
+          pr=$(gh pr view "$PR_URL" --json state,baseRefName,headRefOid,author,isCrossRepository,isDraft,statusCheckRollup)
+          # The trust job alone succeeds even when the test suite was skipped.
+          jq -e --arg sha "$HEAD_SHA" '
+            .state == "OPEN" and .baseRefName == "main" and .headRefOid == $sha and
+            .author.login == "app/dependabot" and (.isCrossRepository or .isDraft | not) and
+            any(.statusCheckRollup[]; .context == "approved-pr-ci" and .state == "SUCCESS") and
+            all(.statusCheckRollup[] | select(.workflowName != "Dependabot auto-merge");
+              (.conclusion // .state) | IN("SUCCESS", "NEUTRAL", "SKIPPED"))
+          ' <<<"$pr" >/dev/null || exit 0
+          gh pr merge --auto --merge "$PR_URL" --match-head-commit "$HEAD_SHA"
