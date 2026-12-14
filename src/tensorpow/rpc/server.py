@@ -859,11 +859,15 @@ class _RpcHttpHandler(BaseHTTPRequestHandler):
             return
         # RFC 9110: Content-Length is 1*DIGIT. Python's int() also accepts
         # signs, underscores and non-ASCII digits, so validate first.
-        content_length = content_length.strip()
+        content_length = content_length.strip(" \t")
         if not content_length or not content_length.isascii() or not content_length.isdigit():
             self._send_json({"error": "invalid content length"}, status=HTTPStatus.BAD_REQUEST)
             return
-        length = int(content_length)
+        try:
+            length = int(content_length)
+        except ValueError:
+            self._send_json({"error": "invalid content length"}, status=HTTPStatus.BAD_REQUEST)
+            return
         rpc_http_server = cast(RpcHttpServer, self.server)
         if length > rpc_http_server.max_body_bytes:
             self._send_json(
