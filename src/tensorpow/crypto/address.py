@@ -16,13 +16,9 @@ MAX_BECH32_LENGTH: Final[int] = 90
 PUBKEY_BYTES: Final[int] = 32
 
 
-@dataclass(eq=False)
+@dataclass(frozen=True)
 class AddressDecodeError(ValueError):
-    """Address decoding failure with optional typo position.
-
-    Not a frozen dataclass: the interpreter and ``contextlib`` assign
-    ``__traceback__`` on exceptions in flight, which a frozen instance rejects.
-    """
+    """Address decoding failure with optional typo position."""
 
     message: str
     error_position: int | None = None

@@ -133,11 +133,7 @@ def reconstruct_fruit(sketch: bytes, mempool: Mempool) -> Fruit | None:
     candidates = _matching_mempool_candidates(decoded, mempool)
     if candidates is None:
         return None
-    try:
-        iblt_difference = _decode_iblt_difference(decoded, candidates.values())
-    except ValueError:
-        # Mempool candidates sharing an IBLT key cannot be reconciled; fall back.
-        return None
+    iblt_difference = _decode_iblt_difference(decoded, candidates.values())
     if iblt_difference is None:
         return None
     sender_only_tx_ids, _receiver_only_tx_ids = iblt_difference

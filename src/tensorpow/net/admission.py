@@ -166,18 +166,16 @@ class PeerAdmission:
         if state is None:
             state = _PeerState(tokens=float(self.config.pow_verify_burst), updated_at=now)
             self._peers[peer_id] = state
-            self._evict(now, keep=peer_id)
+            self._evict(now)
         else:
             self._peers.move_to_end(peer_id)
         return state
 
-    def _evict(self, now: float, *, keep: str) -> None:
+    def _evict(self, now: float) -> None:
         while len(self._peers) > self.config.max_tracked_peers:
             # Prefer evicting an unbanned peer so cycling ids cannot flush active bans.
-            # Never evict ``keep`` (the peer being charged or banned right now): a
-            # detached state would give it an unlimited budget and make it unbannable.
             for candidate, state in self._peers.items():
-                if candidate != keep and state.banned_until <= now:
+                if state.banned_until <= now:
                     del self._peers[candidate]
                     break
             else:
