@@ -1900,3 +1900,144 @@ def test_fresh_store_is_stamped_with_current_rules_version(tmp_path: Path) -> No
     finally:
         store.close()
     _node(tmp_path / "fresh").close()
+
+
+@pytest.mark.parametrize("mode", ["same_tx_twice", "conflicting_spends"])
+def test_fruit_rejects_intra_fruit_duplicate_or_double_spend(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    """One fruit may not carry the same spend twice or two spends of one outpoint.
+
+    Anchor application treats later copies of a tx id as inert, so fruit admission is
+    the place that must refuse an intra-fruit duplicate; a rejected fruit must leave no
+    trace, so the honest single-spend fruit is still admitted afterwards.
+    """
+
+    monkeypatch.setattr(rewards_module, "COINBASE_MATURITY_ANCHORS", 1)
+    payer = Wallet.recover("91" * 32)
+    payee_a = Wallet.recover("92" * 32)
+    payee_b = Wallet.recover("93" * 32)
+    node = _node(tmp_path / "node")
+    genesis = _genesis_anchor()
+    try:
+        assert node.process_anchor(genesis)
+        funding = Transaction.coinbase((Output(10_000, TEMPLATE_PKH, payload=payer.pubkey_hash()),))
+        f0 = _fruit((funding.to_bytes(),), latest_anchor=genesis.block_hash(), nonce=80)
+        assert node.process_fruit(f0)
+        a1 = _canonical_anchor(
+            node, (f0.block_hash(),), parent_anchor=genesis.block_hash(), timestamp_ms=2
+        )
+        assert node.process_anchor(a1)
+        (coin,) = node.utxo_set.by_owner(payer.pubkey_hash())
+
+        def spend_to(recipient: Wallet) -> Transaction:
+            return payer.create_signed_transaction(
+                utxos=(coin,),
+                recipient_address=recipient.address,
+                amount_matoms=9_000,
+                fee_matoms=1_000,
+                current_height=coin.lockheight,
+            )
+
+        first = spend_to(payee_a)
+        second = first if mode == "same_tx_twice" else spend_to(payee_b)
+        assert (second.tx_id() == first.tx_id()) == (mode == "same_tx_twice")
+        bad = _fruit(
+            (_coinbase_tx(81).to_bytes(), first.to_bytes(), second.to_bytes()),
+            latest_anchor=a1.block_hash(),
+            parent_selected=f0.block_hash(),
+            timestamp_ms=3,
+            nonce=81,
+        )
+        result = node.process_fruit(bad)
+        assert not result.accepted
+        # The first copy spends the coin in the fruit's overlay view; the second finds it gone.
+        assert result.reason == "missing_input"
+        assert node._load_fruit(bad.block_hash()) is None
+
+        good = _fruit(
+            (_coinbase_tx(82).to_bytes(), first.to_bytes()),
+            latest_anchor=a1.block_hash(),
+            parent_selected=f0.block_hash(),
+            timestamp_ms=3,
+            nonce=82,
+        )
+        assert node.process_fruit(good).accepted
+    finally:
+        node.close()
+
+
+def test_anchor_applies_only_one_of_two_concurrent_conflicting_spends(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sibling fruits may each carry a different spend of the same coin.
+
+    Each is valid against its named anchor, so both fruits are admitted; the covering
+    anchor must apply exactly one spend and skip the conflicting one, never both.
+    """
+
+    monkeypatch.setattr(rewards_module, "COINBASE_MATURITY_ANCHORS", 1)
+    payer = Wallet.recover("a1" * 32)
+    payee_a = Wallet.recover("a2" * 32)
+    payee_b = Wallet.recover("a3" * 32)
+    node = _node(tmp_path / "node")
+    genesis = _genesis_anchor()
+    try:
+        assert node.process_anchor(genesis)
+        funding = Transaction.coinbase((Output(10_000, TEMPLATE_PKH, payload=payer.pubkey_hash()),))
+        f0 = _fruit((funding.to_bytes(),), latest_anchor=genesis.block_hash(), nonce=70)
+        assert node.process_fruit(f0)
+        a1 = _canonical_anchor(
+            node, (f0.block_hash(),), parent_anchor=genesis.block_hash(), timestamp_ms=2
+        )
+        assert node.process_anchor(a1)
+        (coin,) = node.utxo_set.by_owner(payer.pubkey_hash())
+
+        def spend_to(recipient: Wallet) -> Transaction:
+            return payer.create_signed_transaction(
+                utxos=(coin,),
+                recipient_address=recipient.address,
+                amount_matoms=9_000,
+                fee_matoms=1_000,
+                current_height=coin.lockheight,
+            )
+
+        spend_a, spend_b = spend_to(payee_a), spend_to(payee_b)
+        assert spend_a.tx_id() != spend_b.tx_id()
+        fruit_a = _fruit(
+            (_coinbase_tx(71).to_bytes(), spend_a.to_bytes()),
+            latest_anchor=a1.block_hash(),
+            parent_selected=f0.block_hash(),
+            timestamp_ms=3,
+            nonce=71,
+        )
+        fruit_b = _fruit(
+            (_coinbase_tx(72).to_bytes(), spend_b.to_bytes()),
+            latest_anchor=a1.block_hash(),
+            parent_selected=f0.block_hash(),
+            timestamp_ms=3,
+            nonce=72,
+        )
+        assert node.process_fruit(fruit_a).accepted
+        assert node.process_fruit(fruit_b).accepted
+
+        a2 = _canonical_anchor(
+            node,
+            tuple(sorted((fruit_a.block_hash(), fruit_b.block_hash()))),
+            parent_anchor=a1.block_hash(),
+            timestamp_ms=4,
+        )
+        assert node.process_anchor(a2).accepted
+        assert node.store.get(node_module.COLUMN_DAG, node_module.ANCHOR_TIP_KEY) == a2.block_hash()
+
+        assert node.utxo_set.get(coin.outpoint) is None
+        paid_a = node.utxo_set.by_owner(payee_a.pubkey_hash())
+        paid_b = node.utxo_set.by_owner(payee_b.pubkey_hash())
+        assert len(paid_a) + len(paid_b) == 1
+        (paid,) = paid_a + paid_b
+        assert paid.amount_matoms == 9_000
+    finally:
+        node.close()
