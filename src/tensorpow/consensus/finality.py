@@ -145,7 +145,9 @@ def estimate_finality_seconds(tier: FinalityTier, observed_block_rate: float) ->
         raise TypeError("tier must be FinalityTier")
     if not isinstance(observed_block_rate, int | float) or isinstance(observed_block_rate, bool):
         raise TypeError("observed_block_rate must be numeric")
-    if not isfinite(float(observed_block_rate)) or observed_block_rate <= 0:
+    # Only floats can be non-finite; float() would overflow on a huge (valid) int rate.
+    is_non_finite = isinstance(observed_block_rate, float) and not isfinite(observed_block_rate)
+    if is_non_finite or observed_block_rate <= 0:
         raise ValueError("observed_block_rate must be positive and finite")
 
     if tier in (FinalityTier.NONE, FinalityTier.SEEN):
