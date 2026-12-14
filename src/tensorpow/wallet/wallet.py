@@ -158,7 +158,7 @@ class Wallet:
         _require_u64("current_time_ms", current_time_ms)
         _require_u64("current_height", current_height)
         owned = []
-        for utxo in _require_utxos(utxos):
+        for utxo in _require_unique_outpoints(_require_utxos(utxos)):
             if (
                 utxo.template_id == TEMPLATE_PKH
                 and utxo.owner_pubkey_hash == self.owner_pubkey_hash
@@ -517,7 +517,7 @@ def balance_for_address(utxos: Iterable[UTXO], address: str) -> int:
     owner_hash = _address_hash("address", address)
     return sum(
         utxo.amount_matoms
-        for utxo in _require_utxos(utxos)
+        for utxo in _require_unique_outpoints(_require_utxos(utxos))
         if utxo.template_id == TEMPLATE_PKH and utxo.owner_pubkey_hash == owner_hash
     )
 
@@ -703,6 +703,14 @@ def _require_utxos(utxos: object) -> tuple[UTXO, ...]:
         if not isinstance(utxo, UTXO):
             raise TypeError("utxos must contain UTXO values")
     return result
+
+
+def _require_unique_outpoints(utxos: tuple[UTXO, ...]) -> tuple[UTXO, ...]:
+    """Reject listings that repeat an outpoint, which would double-count its amount."""
+
+    if len({utxo.outpoint for utxo in utxos}) != len(utxos):
+        raise WalletError("utxos contain a duplicate outpoint")
+    return utxos
 
 
 def _require_scrypt_params(*, n: int, r: int, p: int) -> None:
