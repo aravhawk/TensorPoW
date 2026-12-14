@@ -461,6 +461,9 @@ def burned_fee_matoms(fee_floor_matoms_per_kb: int, tx_size_bytes: int) -> int:
 
 
 def _decode_canonical_tx(tx_or_bytes: Transaction | bytes) -> tuple[Transaction, bytes] | None:
+    candidate: object = tx_or_bytes
+    if not isinstance(candidate, bytes | Transaction):
+        return None
     try:
         raw = tx_or_bytes if isinstance(tx_or_bytes, bytes) else tx_or_bytes.to_bytes()
         tx = Transaction.from_bytes(raw)

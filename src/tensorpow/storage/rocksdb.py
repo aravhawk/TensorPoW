@@ -262,6 +262,8 @@ class RocksDBStore:
         if target.exists():
             if not replace:
                 raise FileExistsError("checkpoint path already exists")
+            if self.path.resolve().is_relative_to(target.resolve()):
+                raise ValueError("checkpoint path must not contain the live database")
             if target.is_dir():
                 rmtree(target)
             else:

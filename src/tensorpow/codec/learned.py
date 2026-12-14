@@ -386,7 +386,7 @@ class _Reader:
         _require_bytes("data", self.data)
 
     def bytes(self, length: int) -> bytes:
-        _require_uint("length", length, MAX_LEARNED_COMPRESSED_BYTES)
+        _require_uint("length", length, U64_MAX)
         end = self.offset + length
         if end > len(self.data):
             raise LearnedCodecError("learned codec bytes are truncated")
