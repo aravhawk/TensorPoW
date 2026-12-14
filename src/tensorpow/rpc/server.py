@@ -861,6 +861,13 @@ class _RpcHttpHandler(BaseHTTPRequestHandler):
             self.close_connection = True
             self._send_json({"error": "content length required"}, status=HTTPStatus.LENGTH_REQUIRED)
             return
+        # RFC 9110: Content-Length is 1*DIGIT. Python's int() also accepts
+        # signs, underscores and non-ASCII digits, so validate first.
+        content_length = content_length.strip(" \t")
+        if not content_length or not content_length.isascii() or not content_length.isdigit():
+            self.close_connection = True
+            self._send_json({"error": "invalid content length"}, status=HTTPStatus.BAD_REQUEST)
+            return
         try:
             length = int(content_length)
         except ValueError:
@@ -868,7 +875,7 @@ class _RpcHttpHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "invalid content length"}, status=HTTPStatus.BAD_REQUEST)
             return
         rpc_http_server = cast(RpcHttpServer, self.server)
-        if length < 0 or length > rpc_http_server.max_body_bytes:
+        if length > rpc_http_server.max_body_bytes:
             self.close_connection = True
             self._send_json(
                 {"error": "request body too large"},

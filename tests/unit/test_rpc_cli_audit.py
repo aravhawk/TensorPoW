@@ -489,7 +489,7 @@ def test_http_server_refuses_weak_auth_tokens(auth_token: str) -> None:
     ("request_line", "content_length", "status"),
     [
         (b"POST /rpc HTTP/1.1", b"99999999", b"413"),
-        (b"POST /rpc HTTP/1.1", b"-1", b"413"),
+        (b"POST /rpc HTTP/1.1", b"-1", b"400"),
         (b"POST /rpc HTTP/1.1", b"abc", b"400"),
         (b"POST /nope HTTP/1.1", b"120", b"404"),
     ],
