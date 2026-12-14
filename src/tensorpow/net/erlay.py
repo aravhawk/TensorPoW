@@ -430,6 +430,8 @@ def _decode_syndromes(syndromes: tuple[int, ...], capacity: int) -> tuple[int, .
     item_polynomial = _item_polynomial_from_locator(locator)
     if _poly_gcd(item_polynomial, _poly_derivative(item_polynomial)) != (1,):
         raise ErlaySketchError("Erlay sketch decodes to duplicate short ids")
+    if not _splits_into_linear_factors(item_polynomial):
+        raise ErlaySketchError("Erlay sketch does not split into field elements")
 
     roots = tuple(sorted(_split_linear_roots(item_polynomial)))
     if len(roots) != degree:
@@ -480,6 +482,23 @@ def _item_polynomial_from_locator(locator: tuple[int, ...]) -> tuple[int, ...]:
     if degree <= 0:
         return (0,)
     return _poly_trim((*tuple(locator[degree - index] for index in range(degree)), 1))
+
+
+def _splits_into_linear_factors(polynomial: tuple[int, ...]) -> bool:
+    """Return whether square-free ``polynomial`` divides ``x^(2^64) - x``.
+
+    Checked before root finding so a peer-supplied sketch whose locator has an
+    irreducible non-linear factor is rejected after one Frobenius pass instead
+    of after ``ERLAY_MAX_SPLIT_ATTEMPTS`` trace maps.
+    """
+
+    if _poly_degree(polynomial) <= 1:
+        return True
+    identity = _poly_mod((0, 1), polynomial)
+    frobenius = identity
+    for _ in range(ERLAY_FIELD_BITS):
+        frobenius = _poly_mul_mod(frobenius, frobenius, polynomial)
+    return frobenius == identity
 
 
 def _split_linear_roots(polynomial: tuple[int, ...]) -> tuple[int, ...]:
