@@ -59,6 +59,7 @@ def test_refused_anchor_does_not_evict_held_anchors_on_the_way(
         held_bytes = low.body_size_bytes() + high.body_size_bytes()
         assert node._pending_anchor_bytes == held_bytes
         index_before = _pending_index(node)
+        original_waiters = node._pending_by_fruit.copy()
 
         # A larger height-1 anchor: evicting ``low`` (equal work) is not enough to fit
         # it, and ``high`` outranks it, so it must be refused.
@@ -78,6 +79,9 @@ def test_refused_anchor_does_not_evict_held_anchors_on_the_way(
         assert _held(node) == [low.block_hash(), high.block_hash()]
         assert node._pending_anchor_bytes == held_bytes
         assert _pending_index(node) == index_before
+        # Refusal must leave the existing index in place without rebuilding its sets.
+        for fruit_hash, waiting in original_waiters.items():
+            assert node._pending_by_fruit[fruit_hash] is waiting
     finally:
         node.close()
 

@@ -831,35 +831,29 @@ class TensorPowNode:
             parent_state_checked=parent_state_checked,
         )
         protected = self._pending_ancestors(anchor.header.parent_anchor)
-        # Eviction is all-or-nothing: a newcomer that ends up refused (it may need
-        # several evictions and outrank only some of the victims) must leave the
-        # buffer exactly as it found it.
-        held_before = dict(self._pending_anchors)
-        waiting_before = {
-            fruit_hash: set(waiting) for fruit_hash, waiting in self._pending_by_fruit.items()
-        }
-        bytes_before = self._pending_anchor_bytes
+        # Plan all evictions before touching the potentially large fruit index.
+        evictions: set[bytes] = set()
+        projected_bytes = self._pending_anchor_bytes + body_bytes
         while (
-            len(self._pending_anchors) + 1 > MAX_PENDING_ANCHORS
-            or self._pending_anchor_bytes + body_bytes > MAX_PENDING_ANCHOR_BYTES
+            len(self._pending_anchors) - len(evictions) + 1 > MAX_PENDING_ANCHORS
+            or projected_bytes > MAX_PENDING_ANCHOR_BYTES
         ):
             victims = [
                 (held.meta.cumulative_work, held.sequence, held_hash)
                 for held_hash, held in self._pending_anchors.items()
-                if held_hash not in protected
+                if held_hash not in protected and held_hash not in evictions
             ]
-            refused = not victims
-            if not refused:
-                victim_work, _victim_sequence, victim_hash = min(victims)
-                refused = meta.cumulative_work < victim_work
-            if refused:
-                self._pending_anchors.clear()
-                self._pending_anchors.update(held_before)
-                self._pending_by_fruit.clear()
-                self._pending_by_fruit.update(waiting_before)
-                self._pending_anchor_bytes = bytes_before
+            if not victims:
                 return NodeResult.reject(REASON_ANCHOR_PENDING_FULL)
-            self._drop_pending_anchor(victim_hash)
+            victim_work, _victim_sequence, victim_hash = min(victims)
+            if meta.cumulative_work < victim_work:
+                return NodeResult.reject(REASON_ANCHOR_PENDING_FULL)
+            subtree = self._pending_subtree(victim_hash) - evictions
+            projected_bytes -= sum(self._pending_anchors[h].body_bytes for h in subtree)
+            evictions.update(subtree)
+
+        for victim in evictions:
+            self._remove_pending_entry(victim)
 
         self._pending_anchors[anchor_hash] = entry
         self._pending_anchor_bytes += body_bytes
@@ -911,18 +905,22 @@ class TensorPowNode:
                     del self._pending_by_fruit[fruit_hash]
         return entry
 
-    def _drop_pending_anchor(self, anchor_hash: bytes) -> None:
-        """Remove a held anchor and every held anchor that descends from it."""
+    def _pending_subtree(self, anchor_hash: bytes) -> set[bytes]:
+        """Collect a held anchor and every held anchor that descends from it."""
 
-        doomed = [anchor_hash]
-        while doomed:
-            current = doomed.pop()
-            self._remove_pending_entry(current)
-            doomed.extend(
-                held_hash
-                for held_hash, held in self._pending_anchors.items()
-                if held.anchor.header.parent_anchor == current
-            )
+        subtree = {anchor_hash}
+        pending = [anchor_hash]
+        while pending:
+            current = pending.pop()
+            for held_hash, held in self._pending_anchors.items():
+                if held.anchor.header.parent_anchor == current and held_hash not in subtree:
+                    subtree.add(held_hash)
+                    pending.append(held_hash)
+        return subtree
+
+    def _drop_pending_anchor(self, anchor_hash: bytes) -> None:
+        for held_hash in self._pending_subtree(anchor_hash):
+            self._remove_pending_entry(held_hash)
 
     def _clear_pending_anchors(self) -> None:
         self._pending_anchors.clear()
