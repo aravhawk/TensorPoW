@@ -9,15 +9,16 @@ on:
     workflows: ["Approved PR CI"]
     types: [completed]
 
-permissions:
-  contents: write
-  pull-requests: write
-  checks: read
-  statuses: read
-  actions: read
+permissions: {}
 
 jobs:
   merge:
+    permissions:
+      contents: write
+      pull-requests: write
+      checks: read
+      statuses: read
+      actions: read
     if: >-
       (github.event_name == 'pull_request_target' &&
        github.actor == 'dependabot[bot]' &&
