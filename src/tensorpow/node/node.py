@@ -831,6 +831,14 @@ class TensorPowNode:
             parent_state_checked=parent_state_checked,
         )
         protected = self._pending_ancestors(anchor.header.parent_anchor)
+        # Eviction is all-or-nothing: a newcomer that ends up refused (it may need
+        # several evictions and outrank only some of the victims) must leave the
+        # buffer exactly as it found it.
+        held_before = dict(self._pending_anchors)
+        waiting_before = {
+            fruit_hash: set(waiting) for fruit_hash, waiting in self._pending_by_fruit.items()
+        }
+        bytes_before = self._pending_anchor_bytes
         while (
             len(self._pending_anchors) + 1 > MAX_PENDING_ANCHORS
             or self._pending_anchor_bytes + body_bytes > MAX_PENDING_ANCHOR_BYTES
@@ -840,10 +848,16 @@ class TensorPowNode:
                 for held_hash, held in self._pending_anchors.items()
                 if held_hash not in protected
             ]
-            if not victims:
-                return NodeResult.reject(REASON_ANCHOR_PENDING_FULL)
-            victim_work, _victim_sequence, victim_hash = min(victims)
-            if meta.cumulative_work < victim_work:
+            refused = not victims
+            if not refused:
+                victim_work, _victim_sequence, victim_hash = min(victims)
+                refused = meta.cumulative_work < victim_work
+            if refused:
+                self._pending_anchors.clear()
+                self._pending_anchors.update(held_before)
+                self._pending_by_fruit.clear()
+                self._pending_by_fruit.update(waiting_before)
+                self._pending_anchor_bytes = bytes_before
                 return NodeResult.reject(REASON_ANCHOR_PENDING_FULL)
             self._drop_pending_anchor(victim_hash)
 
