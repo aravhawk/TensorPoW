@@ -25,7 +25,8 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
-    "daytona>=2.8.0,<2.9.0",
+    # Keep the SDK aligned with .github/requirements/daytona-runner.txt until the scripts support v2.
+    "daytona==0.226.1",
     "mypy>=2.4.1,<3.0.0",
     "pre-commit>=4.7.0,<5.0.0",
     "pytest>=9.2.0,<10.0.0",
