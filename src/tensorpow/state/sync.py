@@ -371,7 +371,10 @@ def _decode_utxo_diff(
         end = offset + utxo_len
         if end > len(payload):
             raise UTXOReconciliationError("UTXO diff is truncated in addition bytes")
-        additions.append(UTXO.from_bytes(payload[offset:end]))
+        try:
+            additions.append(UTXO.from_bytes(payload[offset:end]))
+        except ValueError as exc:
+            raise UTXOReconciliationError(f"UTXO diff addition is malformed: {exc}") from exc
         offset = end
 
     if offset != len(payload):
