@@ -8,15 +8,15 @@ import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol, cast
+from typing import Any
 
 from daytona import (
-    CreateSnapshotParams,
     Daytona,
-    DaytonaConfig,
     DaytonaNotFoundError,
-    Resources,
+    DaytonaV0Client,
 )
+from daytona.v0 import CreateSnapshotParams, Resources
+from daytona.v0.common.snapshot import Snapshot
 
 DEFAULT_TEMPLATE = "daytona/snapshots/tensorpow-h100.json"
 DAYTONA_MANAGED_GPU_SNAPSHOT = "daytona-gpu"
@@ -28,30 +28,6 @@ class SnapshotSpec:
     target: str | None
     image: str
     resources: Resources
-
-
-class Snapshot(Protocol):
-    name: str
-    state: str
-    image_name: str
-
-
-class SnapshotService(Protocol):
-    def get(self, name: str) -> Snapshot: ...
-
-    def create(
-        self,
-        params: CreateSnapshotParams,
-        *,
-        on_logs: object | None = None,
-        timeout: float | None = 0,
-    ) -> Snapshot: ...
-
-    def activate(self, snapshot: Snapshot | str) -> Snapshot: ...
-
-
-class DaytonaClient(Protocol):
-    snapshot: SnapshotService
 
 
 def parse_args() -> argparse.Namespace:
@@ -132,7 +108,7 @@ def optional_int(payload: dict[str, Any], key: str) -> int | None:
     return value
 
 
-def ensure_snapshot(daytona: DaytonaClient, spec: SnapshotSpec, *, create: bool) -> Snapshot:
+def ensure_snapshot(daytona: DaytonaV0Client, spec: SnapshotSpec, *, create: bool) -> Snapshot:
     try:
         snapshot = daytona.snapshot.get(spec.name)
         print(
@@ -155,6 +131,7 @@ def ensure_snapshot(daytona: DaytonaClient, spec: SnapshotSpec, *, create: bool)
             name=spec.name,
             image=spec.image,
             resources=spec.resources,
+            region_id=spec.target,
         ),
         timeout=0,
     )
@@ -166,7 +143,7 @@ def main() -> int:
         raise ValueError("DAYTONA_API_KEY is required")
 
     spec = load_spec(Path(args.template), str(args.target) if args.target else None)
-    daytona = cast(DaytonaClient, Daytona(DaytonaConfig(target=spec.target)))
+    daytona = Daytona().v0
     snapshot = ensure_snapshot(daytona, spec, create=not bool(args.no_create))
 
     if bool(args.activate) and snapshot.state.lower() == "inactive":

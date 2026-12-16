@@ -10,21 +10,22 @@ import signal
 import sys
 import time
 import uuid
-from collections.abc import Iterable
 from dataclasses import dataclass
 from types import FrameType
-from typing import Protocol, cast
 
 from daytona import (
-    CreateSandboxFromSnapshotParams,
-    CreateSnapshotParams,
     Daytona,
     DaytonaBadRequestError,
-    DaytonaConfig,
     DaytonaNotFoundError,
     DaytonaRateLimitError,
+    DaytonaV0Client,
+)
+from daytona.v0 import (
+    CreateSandboxFromSnapshotParams,
+    CreateSnapshotParams,
     ListSandboxesQuery,
     Resources,
+    Sandbox,
     SandboxState,
 )
 
@@ -57,61 +58,6 @@ CI_RUN_LABEL = "ci-run"
 class CommandResult:
     exit_code: int
     output: str
-
-
-class ExecuteResponse(Protocol):
-    exit_code: int
-    result: object
-
-
-class SandboxProcess(Protocol):
-    def exec(
-        self,
-        command: str,
-        cwd: str | None = None,
-        env: dict[str, str] | None = None,
-        timeout: int | None = None,
-    ) -> ExecuteResponse: ...
-
-
-class Sandbox(Protocol):
-    id: str
-    state: object
-
-    @property
-    def process(self) -> SandboxProcess: ...
-
-    def delete(self, timeout: float | None = 60, wait: bool = False) -> None: ...
-
-
-class SnapshotService(Protocol):
-    def get(self, name: str) -> object: ...
-
-    def create(
-        self,
-        params: CreateSnapshotParams,
-        *,
-        on_logs: object | None = None,
-        timeout: float | None = 0,
-    ) -> object: ...
-
-
-class DaytonaClient(Protocol):
-    snapshot: SnapshotService
-
-    def get(self, sandbox_id_or_name: str, request_timeout: float | None = None) -> object: ...
-
-    def list(
-        self, query: ListSandboxesQuery | None = None, request_timeout: float | None = None
-    ) -> Iterable[object]: ...
-
-    def create(
-        self,
-        params: CreateSandboxFromSnapshotParams | None = None,
-        *,
-        timeout: float = 60,
-        on_snapshot_create_logs: object | None = None,
-    ) -> object: ...
 
 
 def parse_args() -> argparse.Namespace:
@@ -302,11 +248,11 @@ def ci_run_label() -> str | None:
     return f"{run_id}-{os.environ.get('GITHUB_RUN_ATTEMPT', '1')}"
 
 
-def delete_orphaned_sandbox(daytona: DaytonaClient, name: str) -> None:
+def delete_orphaned_sandbox(daytona: DaytonaV0Client, name: str) -> None:
     """Delete a sandbox that Daytona accepted before a create call failed."""
 
     try:
-        sandbox = cast(Sandbox, daytona.get(name, request_timeout=10))
+        sandbox = daytona.get(name, request_timeout=10)
     except DaytonaNotFoundError:
         return
     print(f"Deleting Daytona sandbox {sandbox.id} left by a failed create", flush=True)
@@ -315,7 +261,7 @@ def delete_orphaned_sandbox(daytona: DaytonaClient, name: str) -> None:
 
 
 def create_sandbox_with_quota_wait(
-    daytona: DaytonaClient,
+    daytona: DaytonaV0Client,
     params: CreateSandboxFromSnapshotParams,
     *,
     attempts: int,
@@ -334,7 +280,7 @@ def create_sandbox_with_quota_wait(
             else params
         )
         try:
-            return cast(Sandbox, daytona.create(attempt_params, timeout=create_timeout))
+            return daytona.create(attempt_params, timeout=create_timeout)
         except BaseException as exc:
             # A create can time out, fail, or be cancelled after Daytona has accepted
             # (and queued) the sandbox, leaving no handle to delete it; find it by name.
@@ -393,7 +339,9 @@ def assert_expected_gpu(
         )
 
 
-def ensure_gpu_snapshot(daytona: DaytonaClient, *, name: str, image: str) -> None:
+def ensure_gpu_snapshot(
+    daytona: DaytonaV0Client, *, name: str, image: str, target: str | None = None
+) -> None:
     try:
         daytona.snapshot.get(name)
     except DaytonaNotFoundError as exc:
@@ -407,19 +355,19 @@ def ensure_gpu_snapshot(daytona: DaytonaClient, *, name: str, image: str) -> Non
             CreateSnapshotParams(
                 name=name,
                 image=image,
+                region_id=target,
                 resources=Resources(gpu=1),
             ),
             timeout=0,
         )
 
 
-def cleanup_run_sandboxes(daytona: DaytonaClient, run_label: str) -> int:
+def cleanup_run_sandboxes(daytona: DaytonaV0Client, run_label: str) -> int:
     """Delete every live sandbox labelled with this CI run; return how many."""
 
     deleted = 0
     query = ListSandboxesQuery(labels={CI_RUN_LABEL: run_label})
-    for item in daytona.list(query, request_timeout=30):
-        sandbox = cast(Sandbox, item)
+    for sandbox in daytona.list(query, request_timeout=30):
         if sandbox.state in (SandboxState.DESTROYED, SandboxState.DESTROYING):
             continue
         print(f"Deleting leftover Daytona sandbox {sandbox.id}", flush=True)
@@ -436,8 +384,7 @@ def main() -> int:
         run_label = ci_run_label()
         if run_label is None:
             raise ValueError("--cleanup only works inside GitHub Actions (GITHUB_RUN_ID unset)")
-        target = str(args.target) if args.target else None
-        client = cast(DaytonaClient, Daytona(DaytonaConfig(target=target)))
+        client = Daytona().v0
         deleted = cleanup_run_sandboxes(client, run_label)
         print(f"Deleted {deleted} leftover Daytona sandbox(es) for run {run_label}.")
         return 0
@@ -457,17 +404,17 @@ def main() -> int:
 
     validate_inputs(repository, sha, snapshot, snapshot_image, expected_device_tokens)
     validate_retry_settings(gpu_create_attempts, gpu_create_wait_seconds, gpu_queue_timeout_minutes)
-    config = DaytonaConfig(target=target)
-    daytona = cast(DaytonaClient, Daytona(config))
+    daytona = Daytona().v0
     sandbox: Sandbox | None = None
 
     try:
-        ensure_gpu_snapshot(daytona, name=snapshot, image=snapshot_image)
+        ensure_gpu_snapshot(daytona, name=snapshot, image=snapshot_image, target=target)
         sandbox = create_sandbox_with_quota_wait(
             daytona,
             CreateSandboxFromSnapshotParams(
                 name=sandbox_name(sha),
                 snapshot=snapshot,
+                target=target,
                 language="python",
                 ephemeral=True,
                 auto_stop_interval=15,
