@@ -103,8 +103,6 @@ jobs:
           enable-cache: false
       - name: Install locked environment
         # Install exactly what uv.lock pins (and pip-audit checks), with hashes.
-        # The lock pins torch 2.13 (< 2.15, which regressed MPS int32 matmul on
-        # GitHub's paravirtual macOS runners); keep it below 2.15 when re-locking.
         run: |
           uv sync --locked --all-extras --python 3.12
           echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
