@@ -68,3 +68,29 @@ def test_ci_installs_the_locked_environment() -> None:
         assert "pip install -e" not in text, workflow.name
         if re.search(r"run: (?:pytest|ruff|mypy)", text):
             assert "uv sync --locked" in text, workflow.name
+
+
+def test_dependabot_ci_is_bound_to_the_verified_head() -> None:
+    directory = WORKFLOWS[0].parent
+    verify = (directory / "dependabot-verify.yml").read_text()
+    assert "pull_request:" in verify
+    assert "dependabot/fetch-metadata@" in verify
+    assert "secrets." not in verify and ": write" not in verify
+
+    workflow = (directory / "dependabot-auto-merge.yml").read_text()
+    assert 'workflows: ["Verify Dependabot PR"]' in workflow
+    assert "workflow_run.actor.login == 'dependabot[bot]'" in workflow
+    assert "workflow_run.head_repository.full_name == github.repository" in workflow
+    assert "actions/checkout" not in workflow
+    validate, jobs = workflow.split("\n  ci:\n")
+    ci, merge = jobs.split("\n  merge:\n")
+    assert '.user.login == "dependabot[bot]"' in validate
+    assert ".head.sha == env.HEAD_SHA" in validate
+    assert ".commit.verification.verified == true" in validate
+    assert "needs.validate.outputs.ready == 'true'" in ci
+    assert "uses: ./.github/workflows/pr-ci-jobs.yml" in ci
+    assert "head_sha: ${{ github.event.workflow_run.head_sha }}" in ci
+    assert "needs: ci" in merge
+    assert ".headRefOid == env.HEAD_SHA" in merge
+    assert '.context == "approved-pr-ci" and .state == "SUCCESS"' in merge
+    assert '--auto --merge --match-head-commit "$HEAD_SHA"' in merge
