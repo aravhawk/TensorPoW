@@ -8,7 +8,7 @@ from pathlib import Path
 from types import ModuleType
 
 import pytest
-from daytona import (
+from daytona.v0 import (
     CreateSandboxFromSnapshotParams,
     DaytonaBadRequestError,
     DaytonaForbiddenError,
@@ -104,9 +104,11 @@ def test_missing_custom_gpu_snapshot_is_created() -> None:
     daytona = FakeDaytona()
     daytona.snapshot = FakeSnapshots(DaytonaNotFoundError("Snapshot not found", status_code=404))
 
-    ci.ensure_gpu_snapshot(daytona, name="tensorpow-gpu", image="python:3.12")
+    ci.ensure_gpu_snapshot(daytona, name="tensorpow-gpu", image="python:3.12", target="earth")
 
     assert len(daytona.snapshot.created) == 1
+    assert daytona.snapshot.created[0].region_id == "earth"
+    assert daytona.snapshot.created[0].resources.gpu == 1
 
 
 def test_snapshot_lookup_errors_other_than_not_found_propagate() -> None:
