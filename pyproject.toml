@@ -20,8 +20,7 @@ dependencies = [
     "protobuf>=5.29.0,<7.0.0",
     "reedsolo>=1.7.0,<2.0.0",
     "rocksdict>=0.3.29,<0.4.0",
-    # 2.15 skips the paravirtual MPS device on GitHub macOS runners.
-    "torch>=2.13.0,<2.15.0",
+    "torch>=2.15.0,<2.16.0",
 ]
 
 [project.optional-dependencies]
