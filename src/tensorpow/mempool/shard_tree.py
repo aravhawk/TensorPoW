@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Final
 
 from tensorpow.crypto.hash import DOMAIN_SHARD_TREE, HASH_LEN_BYTES, domain_hash
+from tensorpow.limits import MAX_FRUIT_PAYLOAD_BYTES as MAX_FRUIT_PAYLOAD_BYTES
 
 ShardId = int
 
@@ -17,7 +18,7 @@ SHARD_MAX_DEPTH: Final[int] = 16
 SHARD_ID_PATH_MASK: Final[int] = (1 << SHARD_ID_DEPTH_SHIFT) - 1
 ROOT_SHARD_ID: Final[ShardId] = 0
 
-MAX_FRUIT_PAYLOAD_BYTES: Final[int] = 8192
+
 SHARD_SPLIT_THRESHOLD_PCT: Final[int] = 80
 SHARD_SPLIT_WINDOW_ANCHORS: Final[int] = 10
 SHARD_MERGE_THRESHOLD_PCT: Final[int] = 20

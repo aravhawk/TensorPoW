@@ -5,26 +5,33 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Final
 
-from tensorpow.crypto.hash import DOMAIN_ADDRESS, HASH_LEN_BYTES, domain_hash, hash_bytes
+from tensorpow.crypto.address import pubkey_hash as pubkey_hash
+from tensorpow.crypto.hash import HASH_LEN_BYTES, hash_bytes
 from tensorpow.crypto.signatures import (
-    ED25519_PUBLIC_KEY_BYTES,
-    ED25519_SIGNATURE_BYTES,
-    SIG_TYPE_ED25519,
+    ML_DSA_65_PUBLIC_KEY_BYTES,
+    ML_DSA_65_SIGNATURE_BYTES,
+    SIG_TYPE_ML_DSA_65,
     verify_by_sig_type,
 )
+from tensorpow.limits import HASHLOCK_MAX_PREIMAGE_BYTES, PUBLIC_KEY_EXPANSION, SIGNATURE_EXPANSION
+from tensorpow.limits import MULTISIG_MAX_KEYS as MULTISIG_MAX_KEYS
 from tensorpow.state.utxo import (
     TEMPLATE_HASHLOCK,
     TEMPLATE_MULTISIG,
     TEMPLATE_PKH,
     UTXO,
+    parse_multisig_payload,
 )
 from tensorpow.tx.transaction import TX_WITNESS_MAX_BYTES, U8_MAX, U16_BYTES, U16_MAX, U64_MAX
 
 SCRIPT_MAX_BYTES: Final[int] = 1024
 SCRIPT_MAX_OPS: Final[int] = 256
 SCRIPT_MAX_STACK_ITEMS: Final[int] = 1024
-SCRIPT_MAX_ELEMENT_BYTES: Final[int] = 520
-MULTISIG_MAX_KEYS: Final[int] = 15
+SCRIPT_MAX_ELEMENT_BYTES: Final[int] = HASHLOCK_MAX_PREIMAGE_BYTES
+_PUSH_EXPANSION: Final = {
+    ML_DSA_65_SIGNATURE_BYTES: SIGNATURE_EXPANSION,
+    ML_DSA_65_PUBLIC_KEY_BYTES: PUBLIC_KEY_EXPANSION,
+}
 
 OP_PUSH: Final[int] = 0x01
 OP_VERIFY: Final[int] = 0x69
@@ -46,7 +53,7 @@ class ScriptContext:
     """Consensus values visible to script execution."""
 
     message: bytes
-    sig_type: int = SIG_TYPE_ED25519
+    sig_type: int = SIG_TYPE_ML_DSA_65
     current_time_ms: int = 0
     current_height: int = 0
 
@@ -137,15 +144,6 @@ def encode_push(item: bytes) -> bytes:
     return bytes((OP_PUSH,)) + len(item).to_bytes(U16_BYTES, "little") + item
 
 
-def pubkey_hash(public_key: bytes) -> bytes:
-    """Return the active address-domain public-key hash."""
-
-    _require_bytes("public_key", public_key)
-    if len(public_key) != ED25519_PUBLIC_KEY_BYTES:
-        raise ValueError(f"public_key must be {ED25519_PUBLIC_KEY_BYTES} bytes")
-    return domain_hash(DOMAIN_ADDRESS, public_key)
-
-
 def validate_template_payload(template_id: int, payload: bytes) -> None:
     """Validate the canonical payload shape for an active output template."""
 
@@ -169,7 +167,7 @@ def verify_template(
     witness: bytes,
     message: bytes,
     *,
-    sig_type: int = SIG_TYPE_ED25519,
+    sig_type: int = SIG_TYPE_ML_DSA_65,
     locktime_ms: int = 0,
     lockheight: int = 0,
     current_time_ms: int = 0,
@@ -204,7 +202,7 @@ def verify_utxo_spend(
     witness: bytes,
     message: bytes,
     *,
-    sig_type: int = SIG_TYPE_ED25519,
+    sig_type: int = SIG_TYPE_ML_DSA_65,
     current_time_ms: int = 0,
     current_height: int = 0,
 ) -> bool:
@@ -246,10 +244,10 @@ def check_locks(
 
 
 def _verify_pkh(payload: bytes, witness: bytes, message: bytes, sig_type: int) -> bool:
-    if len(witness) != ED25519_SIGNATURE_BYTES + ED25519_PUBLIC_KEY_BYTES:
+    if len(witness) != ML_DSA_65_SIGNATURE_BYTES + ML_DSA_65_PUBLIC_KEY_BYTES:
         return False
-    signature = witness[:ED25519_SIGNATURE_BYTES]
-    public_key = witness[ED25519_SIGNATURE_BYTES:]
+    signature = witness[:ML_DSA_65_SIGNATURE_BYTES]
+    public_key = witness[ML_DSA_65_SIGNATURE_BYTES:]
     return pubkey_hash(public_key) == payload and _verify_signature_bytes(
         sig_type,
         message,
@@ -265,11 +263,11 @@ def _verify_multisig_template(
     sig_type: int,
 ) -> bool:
     threshold, public_keys = _parse_multisig_payload(payload)
-    if len(witness) != threshold * ED25519_SIGNATURE_BYTES:
+    if len(witness) != threshold * ML_DSA_65_SIGNATURE_BYTES:
         return False
     signatures = tuple(
-        witness[offset : offset + ED25519_SIGNATURE_BYTES]
-        for offset in range(0, len(witness), ED25519_SIGNATURE_BYTES)
+        witness[offset : offset + ML_DSA_65_SIGNATURE_BYTES]
+        for offset in range(0, len(witness), ML_DSA_65_SIGNATURE_BYTES)
     )
     return _verify_ordered_multisig(sig_type, message, signatures, public_keys)
 
@@ -303,8 +301,8 @@ def _execute_checkmultisig(stack: list[bytes], context: ScriptContext) -> bool:
         reversed(tuple(_pop(stack, "OP_CHECKMULTISIG") for _ in range(pubkey_count)))
     )
     for public_key in public_keys:
-        if len(public_key) != ED25519_PUBLIC_KEY_BYTES:
-            raise ScriptError("multisig public key must be 32 bytes")
+        if len(public_key) != ML_DSA_65_PUBLIC_KEY_BYTES:
+            raise ScriptError(f"multisig public key must be {ML_DSA_65_PUBLIC_KEY_BYTES} bytes")
     _require_distinct_multisig_keys(public_keys)
 
     threshold = _decode_small_int(_pop(stack, "OP_CHECKMULTISIG"), "threshold")
@@ -313,30 +311,17 @@ def _execute_checkmultisig(stack: list[bytes], context: ScriptContext) -> bool:
 
     signatures = tuple(reversed(tuple(_pop(stack, "OP_CHECKMULTISIG") for _ in range(threshold))))
     for signature in signatures:
-        if len(signature) != ED25519_SIGNATURE_BYTES:
-            raise ScriptError("multisig signature must be 64 bytes")
+        if len(signature) != ML_DSA_65_SIGNATURE_BYTES:
+            raise ScriptError(f"multisig signature must be {ML_DSA_65_SIGNATURE_BYTES} bytes")
 
     return _verify_ordered_multisig(context.sig_type, context.message, signatures, public_keys)
 
 
 def _parse_multisig_payload(payload: bytes) -> tuple[int, tuple[bytes, ...]]:
-    if len(payload) < 2:
-        raise ScriptError("multisig payload is truncated")
-    threshold = payload[0]
-    pubkey_count = payload[1]
-    if not 1 <= pubkey_count <= MULTISIG_MAX_KEYS:
-        raise ScriptError("pubkey_count outside multisig range")
-    if not 1 <= threshold <= pubkey_count:
-        raise ScriptError("threshold outside multisig range")
-    expected_len = 2 + pubkey_count * ED25519_PUBLIC_KEY_BYTES
-    if len(payload) != expected_len:
-        raise ScriptError("multisig payload length mismatch")
-    public_keys = tuple(
-        payload[offset : offset + ED25519_PUBLIC_KEY_BYTES]
-        for offset in range(2, len(payload), ED25519_PUBLIC_KEY_BYTES)
-    )
-    _require_distinct_multisig_keys(public_keys)
-    return threshold, public_keys
+    try:
+        return parse_multisig_payload(payload)
+    except ValueError as exc:
+        raise ScriptError(str(exc)) from exc
 
 
 def _infer_inner_template_id(payload: bytes) -> int:
@@ -381,9 +366,9 @@ def _verify_signature_bytes(
     signature: bytes,
     public_key: bytes,
 ) -> bool:
-    if len(signature) != ED25519_SIGNATURE_BYTES:
+    if len(signature) != ML_DSA_65_SIGNATURE_BYTES:
         return False
-    if len(public_key) != ED25519_PUBLIC_KEY_BYTES:
+    if len(public_key) != ML_DSA_65_PUBLIC_KEY_BYTES:
         return False
     return verify_by_sig_type(sig_type, message, signature, public_key)
 
@@ -393,7 +378,7 @@ def _read_push(script: bytes, offset: int) -> tuple[bytes, int]:
         raise ScriptError("truncated push length")
     length = int.from_bytes(script[offset : offset + U16_BYTES], "little")
     offset += U16_BYTES
-    if length > SCRIPT_MAX_ELEMENT_BYTES:
+    if length > SCRIPT_MAX_ELEMENT_BYTES and length not in _PUSH_EXPANSION:
         raise ScriptError("push exceeds max element size")
     end = offset + length
     if end > len(script):
@@ -458,7 +443,7 @@ def _require_template_id(template_id: int) -> None:
 
 def _require_sig_type(sig_type: int) -> None:
     _require_u8("sig_type", sig_type)
-    if sig_type != SIG_TYPE_ED25519:
+    if sig_type != SIG_TYPE_ML_DSA_65:
         raise ScriptError("sig_type must be an active signature type")
 
 
@@ -492,14 +477,28 @@ def _require_bytes(name: str, value: bytes, *, max_len: int | None = None) -> No
 
 def _require_stack_item(name: str, value: bytes) -> None:
     _require_bytes(name, value)
-    if len(value) > SCRIPT_MAX_ELEMENT_BYTES:
-        raise ScriptError(f"{name} exceeds max element size")
+    if len(value) > SCRIPT_MAX_ELEMENT_BYTES and len(value) not in _PUSH_EXPANSION:
+        raise ScriptError(f"{name} exceeds max element size and is not a key or signature")
 
 
 def _require_script(script: bytes) -> None:
     _require_bytes("script", script)
-    if len(script) > SCRIPT_MAX_BYTES:
+    if len(script) <= SCRIPT_MAX_BYTES:
+        return
+    if len(script) > SCRIPT_MAX_BYTES + MULTISIG_MAX_KEYS * sum(_PUSH_EXPANSION.values()):
         raise ScriptError("script exceeds max size")
+    # Preflight oversized scripts before executing any expensive opcodes. Only
+    # exact-width key/signature pushes qualify for the extra space.
+    offset = 0
+    expansion = 0
+    while offset < len(script):
+        opcode = script[offset]
+        offset += 1
+        if opcode == OP_PUSH:
+            item, offset = _read_push(script, offset)
+            expansion += _PUSH_EXPANSION.get(len(item), 0)
+        if offset - expansion > SCRIPT_MAX_BYTES:
+            raise ScriptError("script exceeds max size")
 
 
 __all__ = [

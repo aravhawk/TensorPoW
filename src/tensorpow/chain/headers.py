@@ -12,7 +12,7 @@ from tensorpow.crypto.hash import (
     HASH_LEN_BYTES,
     domain_hash,
 )
-from tensorpow.crypto.signatures import SIG_TYPE_ED25519_BIT
+from tensorpow.crypto.signatures import SIG_TYPE_ML_DSA_65_BIT
 from tensorpow.pow.challenge import (
     FORMAT_EPOCH,
     U16_MAX,
@@ -267,8 +267,8 @@ def _require_format_epoch(value: int) -> None:
 
 def _require_sig_mask(value: int) -> None:
     _require_uint("sig_type_supported", value, U16_MAX)
-    if value != SIG_TYPE_ED25519_BIT:
-        raise ValueError("sig_type_supported must contain only the active Ed25519 bit")
+    if value != SIG_TYPE_ML_DSA_65_BIT:
+        raise ValueError("sig_type_supported must contain only the active ML-DSA-65 bit")
 
 
 def _require_shard_id(value: int) -> None:

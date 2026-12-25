@@ -16,7 +16,11 @@ from tensorpow.codec.learned import (
 )
 from tensorpow.codec.template import compress_tx
 from tensorpow.crypto.hash import hash_bytes
-from tensorpow.crypto.signatures import ED25519_PUBLIC_KEY_BYTES, ED25519_SIGNATURE_BYTES
+from tensorpow.crypto.signatures import (
+    ML_DSA_65_PUBLIC_KEY_BYTES,
+    ML_DSA_65_SIGNATURE_BYTES,
+    SIG_TYPE_ML_DSA_65,
+)
 from tensorpow.state.utxo import TEMPLATE_HASHLOCK, TEMPLATE_MULTISIG, TEMPLATE_PKH, Outpoint
 from tensorpow.tx.script import pubkey_hash
 from tensorpow.tx.transaction import FORMAT_EPOCH, Input, Output, Transaction
@@ -81,9 +85,9 @@ def _simulate_tx(rng: random.Random) -> Transaction:
     input_count = 1 + (rng.randrange(10) == 0)
     inputs = tuple(_simulate_input(rng, index) for index in range(input_count))
     signer_hashes = [
-        pubkey_hash(input_.witness[ED25519_SIGNATURE_BYTES:])
+        pubkey_hash(input_.witness[ML_DSA_65_SIGNATURE_BYTES:])
         for input_ in inputs
-        if len(input_.witness) == ED25519_SIGNATURE_BYTES + ED25519_PUBLIC_KEY_BYTES
+        if len(input_.witness) == ML_DSA_65_SIGNATURE_BYTES + ML_DSA_65_PUBLIC_KEY_BYTES
     ]
     outputs = [_simulate_pkh_output(rng, signer_hashes)]
     if rng.randrange(3) == 0:
@@ -95,7 +99,7 @@ def _simulate_tx(rng: random.Random) -> Transaction:
 
     return Transaction(
         version=FORMAT_EPOCH,
-        sig_type=0,
+        sig_type=SIG_TYPE_ML_DSA_65,
         locktime_ms=0 if rng.randrange(20) else rng.randrange(1, 1_000_000),
         lockheight=0 if rng.randrange(20) else rng.randrange(1, 100_000),
         inputs=inputs,
@@ -106,8 +110,8 @@ def _simulate_tx(rng: random.Random) -> Transaction:
 def _simulate_input(rng: random.Random, index: int) -> Input:
     tx_id = bytes(32) if rng.randrange(6) == 0 else _rng_bytes(rng, 32)
     outpoint = Outpoint(tx_id, index if rng.randrange(4) else rng.randrange(8))
-    signature = _rng_bytes(rng, ED25519_SIGNATURE_BYTES)
-    public_key = _rng_bytes(rng, ED25519_PUBLIC_KEY_BYTES)
+    signature = _rng_bytes(rng, ML_DSA_65_SIGNATURE_BYTES)
+    public_key = _rng_bytes(rng, ML_DSA_65_PUBLIC_KEY_BYTES)
     return Input(outpoint, witness=signature + public_key)
 
 
@@ -127,7 +131,7 @@ def _simulate_multisig_output(rng: random.Random) -> Output:
     pubkey_count = 2 + rng.randrange(3)
     threshold = 1 + rng.randrange(pubkey_count)
     payload = bytes((threshold, pubkey_count)) + b"".join(
-        _rng_bytes(rng, ED25519_PUBLIC_KEY_BYTES) for _ in range(pubkey_count)
+        _rng_bytes(rng, ML_DSA_65_PUBLIC_KEY_BYTES) for _ in range(pubkey_count)
     )
     return Output(
         amount_matoms=1 + rng.randrange(10_000_000),

@@ -19,16 +19,16 @@ from tensorpow.chain.headers import (
     HeaderDecodeError,
 )
 from tensorpow.crypto.hash import DOMAIN_SHARD_TREE, domain_hash
-from tensorpow.crypto.signatures import SIG_TYPE_ED25519_BIT
+from tensorpow.crypto.signatures import SIG_TYPE_ML_DSA_65_BIT
 from tensorpow.pow.challenge import FORMAT_EPOCH, GENESIS_PARENT_HASH
 
 FRUIT_HEADER_BYTES = (
-    "0000010011111111111111111111111111111111111111111111111111111111"
+    "0000020011111111111111111111111111111111111111111111111111111111"
     "1111111101000322222222222222222222222222222222222222222222222222"
     "2222222222222228d84a0537516761310f7989f39006c38a307e45b9a9f8ae34"
     "fd7b5a724bf06215cd5b0700000000010002000700000000000000"
 )
-FRUIT_HEADER_HASH = "72db89383c3fa8d73d37ba472c9b4996548cf4c9703e52cef408a0ae4cbb343c"
+FRUIT_HEADER_HASH = "8baa142bcc4fc4470b5fd81562894cb007ac7259f7315ceb81db2f00fb0f2508"
 ANCHOR_HEADER_BYTES = (
     "0000000000000000000000000000000000000000000000000000000000000000"
     "0000e12431afcbb5661559652f696524ef69e8229b8d9bd5353cd6f54f09503b"
@@ -45,7 +45,7 @@ ANCHOR_HEADER_HASH = "d0767e1393567082a2a6a44eda30bc933c332648a2370c4f98520ffb78
 def _fruit_header() -> FruitHeader:
     return FruitHeader(
         version=FORMAT_EPOCH,
-        sig_type_supported=SIG_TYPE_ED25519_BIT,
+        sig_type_supported=SIG_TYPE_ML_DSA_65_BIT,
         parent_selected=bytes.fromhex("11" * 32),
         parent_bitmap=b"\x03",
         latest_anchor=bytes.fromhex("22" * 32),
@@ -102,7 +102,7 @@ def test_fruit_header_rejects_malformed_fields() -> None:
     with pytest.raises(ValueError, match="FORMAT_EPOCH"):
         _fruit_header().__class__(
             version=1,
-            sig_type_supported=SIG_TYPE_ED25519_BIT,
+            sig_type_supported=SIG_TYPE_ML_DSA_65_BIT,
             parent_selected=bytes(32),
             parent_bitmap=b"",
             latest_anchor=bytes(32),
@@ -111,10 +111,10 @@ def test_fruit_header_rejects_malformed_fields() -> None:
             shard_id=0,
             nonce=0,
         )
-    with pytest.raises(ValueError, match="Ed25519"):
+    with pytest.raises(ValueError, match="ML-DSA-65"):
         FruitHeader(
             version=FORMAT_EPOCH,
-            sig_type_supported=SIG_TYPE_ED25519_BIT | 0x02,
+            sig_type_supported=SIG_TYPE_ML_DSA_65_BIT | 0x01,
             parent_selected=bytes(32),
             parent_bitmap=b"",
             latest_anchor=bytes(32),
@@ -126,7 +126,7 @@ def test_fruit_header_rejects_malformed_fields() -> None:
     with pytest.raises(ValueError, match="max length"):
         FruitHeader(
             version=FORMAT_EPOCH,
-            sig_type_supported=SIG_TYPE_ED25519_BIT,
+            sig_type_supported=SIG_TYPE_ML_DSA_65_BIT,
             parent_selected=bytes(32),
             parent_bitmap=bytes(PARENT_BITMAP_MAX_BYTES + 1),
             latest_anchor=bytes(32),
@@ -138,7 +138,7 @@ def test_fruit_header_rejects_malformed_fields() -> None:
     with pytest.raises(ValueError, match="path"):
         FruitHeader(
             version=FORMAT_EPOCH,
-            sig_type_supported=SIG_TYPE_ED25519_BIT,
+            sig_type_supported=SIG_TYPE_ML_DSA_65_BIT,
             parent_selected=bytes(32),
             parent_bitmap=b"",
             latest_anchor=bytes(32),
@@ -162,7 +162,7 @@ def test_effective_parent_hashes_validate_bitmap_bounds_and_duplicates() -> None
         header.effective_parent_hashes((bytes.fromhex("33" * 32),))
     duplicate_header = FruitHeader(
         version=FORMAT_EPOCH,
-        sig_type_supported=SIG_TYPE_ED25519_BIT,
+        sig_type_supported=SIG_TYPE_ML_DSA_65_BIT,
         parent_selected=bytes.fromhex("33" * 32),
         parent_bitmap=b"\x01",
         latest_anchor=bytes(32),

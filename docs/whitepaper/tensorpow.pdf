@@ -13,7 +13,7 @@ endobj
 << /Type /Font /Subtype /Type1 /BaseFont /Courier >>
 endobj
 5 0 obj
-<< /Length 5115 >>
+<< /Length 5068 >>
 stream
 BT
 /F1 8 Tf
@@ -127,17 +127,19 @@ T*
 T*
 (shard trees, fee floors, and data-availability samples.) Tj
 T*
-(Ed25519 is the only active signature type at genesis. Transaction inputs carry a) Tj
+(FIPS 204 ML-DSA-65 is the only active signature scheme from genesis. The) Tj
 T*
-(signature type, and verifiers dispatch through a fixed signature table. Unknown) Tj
+(transaction type is 1 and the fruit capability mask is 2. Signers use the) Tj
 T*
-(signature types fail validation. The reserved post-quantum signature identifier) Tj
+(context `TensorPoW/ML-DSA-65/v1`. A 32-byte recovery seed yields a 1,952-byte) Tj
 T*
-(does not validate until a hardfork activates rules for it.) Tj
+(raw public key. Each signature is 3,309 bytes. Classical libp2p peer identities) Tj
+T*
+(cannot authorize spends.) Tj
 T*
 (Tensorcoin addresses are lowercase Bech32m strings with the human-readable part) Tj
 T*
-(`tsc`. The payload is `BLAKE3\(DOMAIN_ADDRESS || ed25519_public_key\)`, converted) Tj
+(`tsc`. The payload is `BLAKE3\(DOMAIN_ADDRESS || ml_dsa_65_public_key\)`, converted) Tj
 T*
 (from 8-bit bytes to 5-bit Bech32m words. Mixed case, wrong HRP, invalid) Tj
 T*
@@ -157,8 +159,6 @@ T*
 T*
 (accumulator must not wrap, and floating-point promotion is not a valid) Tj
 T*
-(consensus implementation. Canonical output bytes serialize every INT32 cell in) Tj
-T*
 ET
 endstream
 endobj
@@ -173,5 +173,5 @@ xref
 trailer
 << /Size 6 /Root 1 0 R >>
 startxref
-5481
+5434
 %%EOF

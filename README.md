@@ -6,8 +6,28 @@ INT8 tensor computation and a fruit/anchor block structure designed for
 cross-backend consensus verification.
 
 The implementation is written in Python 3.12+, with PyTorch for portable tensor
-execution, Cython for hot paths, BLAKE3 for hashing, Ed25519 for signatures,
+execution, Cython for hot paths, BLAKE3 for hashing, ML-DSA-65 for signatures,
 libp2p for peer networking, and RocksDB for durable node state.
+
+## Signatures from genesis
+
+Tensorcoin spends, founder keys and signed launch evidence use
+[FIPS 204 ML-DSA-65](https://csrc.nist.gov/pubs/fips/204/final) through
+[cryptography](https://cryptography.io/en/latest/hazmat/primitives/asymmetric/mldsa/).
+Use the locked environment with an ML-DSA-capable OpenSSL provider. There is
+no fallback to classical signatures. The libp2p transport still uses Ed25519
+PeerIds. Peer identities cannot authorize spends.
+
+Generate fresh wallets and ceremony artifacts for this pre-launch network.
+Old keystores, test chains and signed evidence are incompatible. Recovery uses
+a 32-byte ML-DSA seed. Never reuse a seed from another scheme. Addresses remain
+lowercase `tsc` Bech32m encodings of the domain-separated hash of the raw
+1,952-byte public key. Check the recipient's newly derived address before sending.
+
+A standard witness carries a 3,309-byte signature and the public key. Re-signing
+can change the witness ID while preserving the transaction ID. Fees use actual
+serialized bytes. The 8 KiB base budget remains in force alongside physical
+limits of 60 KiB per transaction and 64 KiB per fruit payload.
 
 ## Architecture
 
