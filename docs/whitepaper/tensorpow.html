@@ -235,14 +235,14 @@ is used for PoW challenges, PoW outputs, fruit headers, anchor headers,
 transaction IDs, signature hashes, outpoints, UTXO values, Merkle nodes,
 addresses, genesis, shard trees, fee floors, and data-availability
 samples.</p>
-<p>Ed25519 is the only active signature type at genesis. Transaction
-inputs carry a signature type, and verifiers dispatch through a fixed
-signature table. Unknown signature types fail validation. The reserved
-post-quantum signature identifier does not validate until a hardfork
-activates rules for it.</p>
+<p>FIPS 204 ML-DSA-65 is the only active signature scheme from genesis.
+The transaction type is 1 and the fruit capability mask is 2. Signers
+use the context <code>TensorPoW/ML-DSA-65/v1</code>. A 32-byte recovery
+seed yields a 1,952-byte raw public key. Each signature is 3,309 bytes.
+Classical libp2p peer identities cannot authorize spends.</p>
 <p>Tensorcoin addresses are lowercase Bech32m strings with the
 human-readable part <code>tsc</code>. The payload is
-<code>BLAKE3(DOMAIN_ADDRESS || ed25519_public_key)</code>, converted
+<code>BLAKE3(DOMAIN_ADDRESS || ml_dsa_65_public_key)</code>, converted
 from 8-bit bytes to 5-bit Bech32m words. Mixed case, wrong HRP, invalid
 checksums, invalid padding, and wrong decoded payload lengths are
 invalid.</p>
@@ -279,7 +279,8 @@ parent, a bitmap of additional parents selected from the latest anchor’s
 parent candidate list, the latest anchor, the transaction Merkle root,
 timestamp, shard id, and nonce. A fruit body must include a coinbase
 transaction first and may then carry non-coinbase transactions for its
-shard. The aggregate fruit payload is capped at 8 KB.</p>
+shard. The aggregate fruit payload is capped at 64 KiB, with an 8 KiB
+base budget excluding key and signature expansion.</p>
 <p>Anchors commit ordering and global interval state. An anchor header
 commits to its parent anchor, the covered fruit set, the parent
 candidate list, the shard tree, the fee-floor set, and anchor reward
@@ -302,11 +303,13 @@ commitment depth. Wall-clock finality estimates are advisory and do not
 affect validity.</p>
 <h2 id="transactions-scripts-and-utxo-state">6. Transactions, Scripts,
 and UTXO State</h2>
-<p>A transaction ID is
-<code>BLAKE3(DOMAIN_TX_ID || canonical_tx_bytes)</code>. A signature
-hash is
-<code>BLAKE3(DOMAIN_TX_SIGHASH || canonical_tx_bytes_with_empty_witnesses || input_index_le)</code>.
-Transaction size is capped at 8 KB.</p>
+<p>Transaction IDs hash the canonical transaction with empty witnesses
+under <code>DOMAIN_TX_ID</code>. Fruit Merkle roots commit to the
+complete signed bytes through <code>DOMAIN_TX_WITNESS_ID</code>, so
+randomized signatures do not alter routing. A signature hash is
+<code>BLAKE3(DOMAIN_TX_SIGHASH || canonical_tx_bytes_with_empty_witnesses || input_index_u32_le || all_spent_amounts_u64_le)</code>.
+Transactions are limited to 60 KiB serialized and the same 8 KiB base
+budget as fruits.</p>
 <p>Transaction inputs reference 36-byte outpoints: a 32-byte transaction
 ID and a 4-byte little-endian output index. Outputs carry a matom
 amount, template id, wall-time lock, height lock, and bounded template
@@ -315,7 +318,7 @@ fruit, and must not mint more than the assigned subsidy plus tips.</p>
 <p>Active output templates are:</p>
 <ul>
 <li><code>TEMPLATE_PKH</code>, whose payload is an owner public-key hash
-and whose witness is an Ed25519 signature plus public key.</li>
+and whose witness is an ML-DSA-65 signature plus public key.</li>
 <li><code>TEMPLATE_MULTISIG</code>, whose payload is a threshold and
 bounded public-key list.</li>
 <li><code>TEMPLATE_HASHLOCK</code>, whose witness reveals a BLAKE3
@@ -385,10 +388,11 @@ is a capacity-control mechanism for each shard. Tips compensate the
 fruit miner that included the transaction.</p>
 <h2 id="genesis-commitment">10. Genesis Commitment</h2>
 <p>Genesis construction is deterministic and public. The genesis
-commitment hashes the mainnet chain id, era marker, whitepaper hash,
-selected Bitcoin block hash, selected Ethereum block hash, founder
-permanent identity public-key hash, empty UTXO root, initial shard-tree
-root, and initial fee-floor root:</p>
+commitment hashes the mainnet chain id, era marker
+<code>tensorpow-2026-ml-dsa-65</code>, whitepaper hash, selected Bitcoin
+block hash, selected Ethereum block hash, founder permanent identity
+public-key hash, empty UTXO root, initial shard-tree root, and initial
+fee-floor root:</p>
 <pre class="text"><code>genesis_commitment = BLAKE3(
     DOMAIN_GENESIS ||
     GENESIS_CHAIN_ID_MAINNET ||
@@ -451,7 +455,7 @@ soak has completed. Those are separate launch gates.</p>
 <code>tests/unit/test_hash.py</code></td>
 </tr>
 <tr>
-<td>Ed25519 dispatch and Bech32m address validation</td>
+<td>ML-DSA-65 dispatch and Bech32m address validation</td>
 <td><code>tests/unit/test_signatures.py</code>,
 <code>tests/unit/test_address.py</code></td>
 </tr>

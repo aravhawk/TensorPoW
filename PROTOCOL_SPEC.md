@@ -36,7 +36,7 @@ data dir is stamped with the current revision.
 - `tx_id` excludes witnesses; the new `wtx_id` covers them and feeds
   `tx_merkle_root` (section 10).
 - Anchor reward outputs mature like coinbase outputs (section 16).
-- Ed25519 edge-case acceptance is explicit (section 2).
+- ML-DSA-65 is mandatory from genesis (section 2).
 - Gossip topics are chain-scoped and payload ceilings are lower (section 13).
 - Fruit validity depends only on the fruit and the committed data it names: spends
   are validated against the post-state of the fruit's `latest_anchor` branch (not a
@@ -103,30 +103,27 @@ helpers, but consensus serialization MUST NOT depend on secret keys.
 
 ### Signatures
 
-`SIG_TYPE_ED25519` is the only active signature type at genesis. Ed25519 public
-keys are `ED25519_PUBLIC_KEY_BYTES`, private keys are `ED25519_PRIVATE_KEY_BYTES`
-seed bytes, and signatures are `ED25519_SIGNATURE_BYTES`.
+`SIG_TYPE_ML_DSA_65` (1) is the sole active transaction signature type from
+genesis, including the type byte of zero-input coinbases. Type 0 and all
+unknown types MUST fail. Fruit headers and their PoW preimages MUST carry
+exactly the capability mask `0x0002`. Anchors and fruits use proof of work.
+There is no separate block signature.
 
-Transaction inputs carry a `sig_type` field. Implementations MUST dispatch
-signature verification through a table equivalent to:
+Signers and verifiers MUST use pure ML-DSA-65 from FIPS 204, with the exact
+ASCII context `TensorPoW/ML-DSA-65/v1` (no terminator). The message for a spend
+is the 32-byte section 10 sighash. Launch monitors sign their existing
+domain-prefixed canonical evidence messages. Neither HashML-DSA nor external
+mu is used. Wallets store the 32-byte key-generation seed encrypted, never an
+expanded secret key. The keystore format and AES-GCM associated data are both
+`tensorpow-wallet-keystore-ml-dsa-65`.
 
-```text
-SIG_DISPATCH = {
-    SIG_TYPE_ED25519: ed25519_verify,
-}
-```
-
-Unknown signature types MUST fail validation. `SIG_TYPE_ML_DSA_RESERVED` is a
-reserved identifier and MUST NOT validate before a hardfork activates it.
-
-Ed25519 acceptance is defined explicitly rather than by any library's edge-case
-behaviour. In addition to RFC 8032 cofactorless verification, a signature MUST be
-rejected when:
-
-- `S` (bytes 32..63 of the signature, little-endian) is `>= L`, the group order;
-- the public key `A` or the signature's `R` (bytes 0..31) is a non-canonical point
-  encoding (the 255-bit `y` value is `>= p = 2^255 - 19`);
-- `A` or `R` is a small-order point (order 1, 2, 4 or 8).
+Use the exact FIPS 204 pkEncode (1,952 bytes) and sigEncode (3,309 bytes)
+outputs without containers, padding or suffixes. Verification MUST enforce
+the FIPS 204 length, norm, canonical hint and challenge checks using the
+library verifier. Signatures may be randomized. Consensus compares submitted
+bytes and MUST NOT regenerate a signature to validate it. The founder and
+monitor records use lowercase hexadecimal for raw public keys and signatures.
+Ed25519 PeerIds identify libp2p hosts only and have no signing authority here.
 
 Signature verification MUST use a constant-time library implementation. Batch
 verification MAY be used, but the result MUST be identical to verifying each
@@ -279,7 +276,7 @@ Fruit header byte layout:
 | Field | Type | Bytes | Validation |
 |---|---:|---:|---|
 | `version` | `uint16` | `U16_BYTES` | MUST equal `FORMAT_EPOCH`. |
-| `sig_type_supported` | `uint16` bitmask | `U16_BYTES` | MUST include `SIG_TYPE_ED25519_BIT`. Unknown active bits invalid. |
+| `sig_type_supported` | `uint16` bitmask | `U16_BYTES` | MUST equal `SIG_TYPE_ML_DSA_65_BIT`. |
 | `parent_selected` | hash | `HASH_LEN_BYTES` | MUST reference a known fruit, or equal `GENESIS_PARENT_HASH` only when the `latest_anchor` body has an empty parent-candidate list. |
 | `parent_bitmap_len` | `uint16` | `U16_BYTES` | MUST be `<= PARENT_BITMAP_MAX_BYTES`. |
 | `parent_bitmap` | bytes | `parent_bitmap_len` | Additional parents over the latest-anchor candidate window. |
@@ -656,7 +653,7 @@ A Tensorcoin address is a lowercase Bech32m string with HRP `ADDRESS_HRP`.
 Address payload:
 
 ```text
-pubkey_hash = BLAKE3(DOMAIN_ADDRESS || ed25519_public_key)
+pubkey_hash = BLAKE3(DOMAIN_ADDRESS || ml_dsa_65_public_key)
 address = bech32m_encode(ADDRESS_HRP, convertbits(pubkey_hash, 8, 5, pad=True))
 ```
 
@@ -717,7 +714,17 @@ Transaction byte layout:
 | `output_count` | `uint16` | `U16_BYTES` | MUST be nonzero. |
 | `outputs` | repeated output | variable | Output index is list position. |
 
-Serialized transaction size MUST be `<= MAX_TX_BYTES`.
+Serialized transaction size MUST be `<= MAX_TX_BYTES`. A transaction and the
+entire framed fruit payload each also have an 8,192-byte base budget. Count
+all serialized bytes, including count and length prefixes, then subtract
+1,920 per raw public key and 3,245 per signature in standard witness and
+multisig output slots. This charges 32 and 64 base bytes respectively.
+Unrecognized witnesses receive no deduction and MUST fit in 2,048 bytes.
+A standard witness is exactly 5,261 bytes (PKH) or 1 to 15 concatenated
+3,309-byte signatures (multisig), optionally preceded by a uint16 little-endian
+preimage length and that many bytes (at most 520) for a hashlock. Template
+verification MUST still check the actual spent output, threshold and keys.
+Fees, relay bounds and shard utilization always use physical bytes.
 
 Input layout:
 
@@ -770,6 +777,11 @@ Scripts are stack machines with byte opcodes from the constants table. Script
 execution MUST be deterministic, bounded by `SCRIPT_MAX_OPS`, and fail on stack
 underflow, invalid opcode, invalid signature type, non-minimal push, or exceeding
 `SCRIPT_MAX_STACK_ITEMS`.
+
+The 520-byte stack element bound admits two additional exact widths, 1,952
+and 3,309. Such pushes count as 32 and 64 bytes respectively, plus their
+three framing bytes, against the 1,024-byte script budget. No serialized script
+may exceed 78,499 bytes. Hashlock preimages retain the 520-byte bound.
 
 Boolean predicates are canonical. False is encoded as the empty byte string and
 true is encoded as the single byte `0x01`; `OP_VERIFY` and the final script result
@@ -1011,10 +1023,17 @@ header (`codec_id_u16_le || uncompressed_len_u32_le ||
 compressed_len_u32_le`) followed by:
 
 `TEMPLATE_CODEC_MAGIC` (`TPTC`) || `TEMPLATE_RANGE_CODER_ADAPTIVE` (`0x01`)
-|| `template_payload_len_u32_le` || `range_bitstream`.
+|| `template_payload_len_u32_le` || `range_len_u32_le` || `range_bitstream`
+|| `witness_bytes`. The range length covers only the bitstream. Witness
+bytes follow in input order. The range-coded metadata after each outpoint
+is tag 0 and a minimal varint length for opaque witnesses, tag 1 for a first
+PKH signature/key pair, or tag 2 and a minimal zero-based varint index into
+prior tag-1 keys for a repeated key. Tag 2 carries only the new signature
+in the suffix. The encoder MUST use the first matching key and MUST exhaust
+both streams on decode.
 
 The template payload strips the default transaction version, default
-`SIG_TYPE_ED25519`, final input sequences, standard witness lengths, zero
+`SIG_TYPE_ML_DSA_65`, final input sequences, standard witness lengths, zero
 locks, and signer PKH repetitions. The range bitstream is a deterministic
 32-bit integer arithmetic/range coder over 256 byte symbols with initial
 frequency `1` for every symbol and adaptive integer rescaling. It uses no
@@ -1187,6 +1206,9 @@ Selection rules:
 - The Ethereum block is the latest finalized Ethereum block before ceremony
   start UTC.
 
+The founder hash uses the section 9 derivation over the raw ML-DSA-65 public
+key. The era marker binds the signature scheme even for identical input hashes.
+
 Genesis commitment:
 
 ```text
@@ -1273,12 +1295,12 @@ roots.
 
 | Constant | Value | Meaning |
 |---|---:|---|
-| `SIG_TYPE_ED25519` | `0` | Active Ed25519 signature type. |
-| `SIG_TYPE_ML_DSA_RESERVED` | `1` | Reserved post-quantum signature type. |
-| `SIG_TYPE_ED25519_BIT` | `1 << SIG_TYPE_ED25519` | Fruit header capability bit. |
-| `ED25519_PUBLIC_KEY_BYTES` | `32` | Ed25519 public key size. |
-| `ED25519_PRIVATE_KEY_BYTES` | `32` | Ed25519 seed size. |
-| `ED25519_SIGNATURE_BYTES` | `64` | Ed25519 signature size. |
+| `SIG_TYPE_ML_DSA_65` | `1` | Sole active ML-DSA-65 signature type. |
+| `SIG_TYPE_LEGACY` | `0` | Inactive, always invalid. |
+| `SIG_TYPE_ML_DSA_65_BIT` | `1 << SIG_TYPE_ML_DSA_65` | Fruit header capability bit. |
+| `ML_DSA_65_PUBLIC_KEY_BYTES` | `1952` | ML-DSA-65 public key size. |
+| `ML_DSA_65_PRIVATE_KEY_BYTES` | `32` | ML-DSA-65 seed size. |
+| `ML_DSA_65_SIGNATURE_BYTES` | `3309` | ML-DSA-65 signature size. |
 | `ADDRESS_HRP` | `tsc` | Bech32m human-readable part. |
 | `ADDRESS_HASH_BYTES` | `32` | Address payload after 5-bit decode. |
 | `BECH32M_CONST` | `0x2bc830a3` | Bech32m checksum constant. |
@@ -1344,18 +1366,18 @@ roots.
 
 | Constant | Value | Meaning |
 |---|---:|---|
-| `MAX_TX_BYTES` | `8192` | Maximum serialized transaction size. |
-| `MAX_FRUIT_PAYLOAD_BYTES` | `8192` | Maximum serialized non-header fruit payload, including `tx_count` and every transaction length prefix. |
+| `MAX_TX_BYTES` | `61440` | Maximum serialized transaction size. |
+| `MAX_FRUIT_PAYLOAD_BYTES` | `65536` | Maximum serialized non-header fruit payload, including `tx_count` and every transaction length prefix. |
 | `MIN_FRUIT_TX_COUNT` | `1` | Coinbase is mandatory. |
 | `OUTPOINT_BYTES` | `36` | Transaction hash plus output index. |
 | `TX_SEQUENCE_FINAL` | `0xffffffff` | Final sequence value. |
-| `TX_WITNESS_MAX_BYTES` | `2048` | Max input witness bytes. |
-| `TX_OUTPUT_PAYLOAD_MAX_BYTES` | `2048` | Max output payload bytes. |
+| `TX_WITNESS_MAX_BYTES` | `50157` | Max input witness bytes. |
+| `TX_OUTPUT_PAYLOAD_MAX_BYTES` | `29314` | Max output payload bytes. |
 | `COINBASE_INPUT_COUNT` | `0` | Coinbase transaction input count. |
-| `SCRIPT_MAX_BYTES` | `1024` | Max script bytes. |
+| `SCRIPT_MAX_BYTES` | `1024` | Max base script bytes. |
 | `SCRIPT_MAX_OPS` | `256` | Max script op count. |
 | `SCRIPT_MAX_STACK_ITEMS` | `1024` | Max script stack items. |
-| `SCRIPT_MAX_ELEMENT_BYTES` | `520` | Max pushed element bytes. |
+| `SCRIPT_MAX_ELEMENT_BYTES` | `520` | Max ordinary element bytes (see section 10). |
 | `MULTISIG_MAX_KEYS` | `15` | Max public keys in multisig. |
 | `TEMPLATE_PKH` | `0` | Pay-to-public-key-hash template. |
 | `TEMPLATE_MULTISIG` | `1` | N-of-M multisig template. |
@@ -1363,7 +1385,7 @@ roots.
 | `OP_PUSH` | `0x01` | Push length-prefixed bytes. |
 | `OP_DUP` | `0x76` | Duplicate stack top. |
 | `OP_HASH256` | `0xaa` | BLAKE3 hash to `HASH_LEN_BYTES`. |
-| `OP_CHECKSIG` | `0xac` | Ed25519 signature check. |
+| `OP_CHECKSIG` | `0xac` | ML-DSA-65 signature check. |
 | `OP_CHECKMULTISIG` | `0xae` | Multisig verification. |
 | `OP_HASHLOCK` | `0xb1` | Hash preimage check. |
 | `OP_CHECKLOCKTIME` | `0xb2` | Wall-time lock check. |
@@ -1396,8 +1418,8 @@ roots.
 | `WIRE_MAGIC_BYTES` | `4` | Wire magic length. |
 | `WIRE_CHECKSUM_BYTES` | `4` | Payload checksum length. |
 | `WIRE_MAX_PAYLOAD_BYTES` | `4194304` | Max wire payload size for any message type. |
-| `MAX_FRUIT_WIRE_PAYLOAD_BYTES` | `16384` | Max fruit message payload. |
-| `MAX_TX_WIRE_PAYLOAD_BYTES` | `8192` | Max transaction message payload. |
+| `MAX_FRUIT_WIRE_PAYLOAD_BYTES` | `73728` | Max fruit message payload. |
+| `MAX_TX_WIRE_PAYLOAD_BYTES` | `61440` | Max transaction message payload. |
 | `MAX_ANCHOR_WIRE_PAYLOAD_BYTES` | `2097152` | Max anchor message payload; MUST equal `MAX_ANCHOR_BODY_BYTES`. |
 | `MSG_TYPE_FRUIT` | `0x0001` | Fruit wire message. |
 | `MSG_TYPE_ANCHOR` | `0x0002` | Anchor wire message. |
@@ -1498,7 +1520,7 @@ roots.
 |---|---:|---|
 | `GENESIS_CHAIN_ID_MAINNET` | `tensorpow-mainnet` | Mainnet chain identifier. |
 | `GENESIS_CHAIN_ID_TESTNET` | `tensorpow-testnet` | Testnet chain identifier. |
-| `GENESIS_ERA_MARKER` | `tensorpow-2026` | Genesis era marker. |
+| `GENESIS_ERA_MARKER` | `tensorpow-2026-ml-dsa-65` | Genesis era marker. |
 | `GENESIS_BTC_CONFIRMATIONS` | `6` | Bitcoin confirmation requirement. |
 | `GENESIS_BTC_SELECTION_RULE` | latest pre-ceremony block with required confirmations | Bitcoin anchor selection. |
 | `GENESIS_ETH_SELECTION_RULE` | latest pre-ceremony finalized block | Ethereum anchor selection. |
@@ -1511,7 +1533,7 @@ roots.
 ## References
 
 - BLAKE3 specification: https://github.com/BLAKE3-team/BLAKE3-specs
-- Ed25519 / EdDSA: https://www.rfc-editor.org/rfc/rfc8032
+- ML-DSA-65 (FIPS 204) https://csrc.nist.gov/pubs/fips/204/final
 - Bech32 and Bech32m: https://github.com/bitcoin/bips/blob/master/bip-0173.mediawiki
   and https://github.com/bitcoin/bips/blob/master/bip-0350.mediawiki
 - PHANTOM/GHOSTDAG: https://eprint.iacr.org/2018/104.pdf

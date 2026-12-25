@@ -11,18 +11,24 @@ from pathlib import Path
 from typing import Final, cast
 
 from cryptography.exceptions import InvalidTag
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
 from tensorpow.crypto.address import address_to_pubkey_hash, pubkey_to_address, validate_address
-from tensorpow.crypto.signatures import ED25519_PRIVATE_KEY_BYTES, SIG_TYPE_ED25519, Keypair, sign
+from tensorpow.crypto.signatures import (
+    ML_DSA_65_PRIVATE_KEY_BYTES,
+    ML_DSA_65_PUBLIC_KEY_BYTES,
+    SIG_TYPE_ML_DSA_65,
+    Keypair,
+    public_key_from_seed,
+    sign,
+)
 from tensorpow.state.utxo import MAX_SUPPLY_MATOMS, TEMPLATE_PKH, UTXO, Outpoint
 from tensorpow.tx.script import pubkey_hash, verify_template
 from tensorpow.tx.transaction import FORMAT_EPOCH, Input, Output, Transaction
 
-KEYSTORE_FORMAT: Final[str] = "tensorpow-wallet-keystore"
-KEYSTORE_AAD: Final[bytes] = b"tensorpow-wallet-keystore"
+KEYSTORE_FORMAT: Final[str] = "tensorpow-wallet-keystore-ml-dsa-65"
+KEYSTORE_AAD: Final[bytes] = b"tensorpow-wallet-keystore-ml-dsa-65"
 KEYSTORE_CIPHER: Final[str] = "aes-256-gcm"
 KEYSTORE_KDF: Final[str] = "scrypt"
 
@@ -55,7 +61,7 @@ class WalletMetadata:
     address: str
 
     def __post_init__(self) -> None:
-        _require_exact_bytes("public_key", self.public_key, 32)
+        _require_exact_bytes("public_key", self.public_key, ML_DSA_65_PUBLIC_KEY_BYTES)
         if not validate_address(self.address):
             raise WalletError("wallet address is invalid")
         if pubkey_to_address(self.public_key) != self.address:
@@ -64,15 +70,15 @@ class WalletMetadata:
 
 @dataclass(frozen=True, slots=True)
 class Wallet:
-    """Single-key Ed25519 wallet for standard PKH outputs."""
+    """Single-key ML-DSA-65 wallet for standard PKH outputs."""
 
     private_key: bytes = field(repr=False)
     public_key: bytes
 
     def __post_init__(self) -> None:
-        _require_exact_bytes("private_key", self.private_key, ED25519_PRIVATE_KEY_BYTES)
-        _require_exact_bytes("public_key", self.public_key, 32)
-        if _public_key_from_seed(self.private_key) != self.public_key:
+        _require_exact_bytes("private_key", self.private_key, ML_DSA_65_PRIVATE_KEY_BYTES)
+        _require_exact_bytes("public_key", self.public_key, ML_DSA_65_PUBLIC_KEY_BYTES)
+        if public_key_from_seed(self.private_key) != self.public_key:
             raise WalletError("public key does not match private seed")
 
     @classmethod
@@ -84,10 +90,10 @@ class Wallet:
 
     @classmethod
     def from_seed(cls, seed: bytes) -> Wallet:
-        """Recover a wallet from a raw 32-byte Ed25519 private-key seed."""
+        """Recover a wallet from a raw 32-byte ML-DSA-65 private-key seed."""
 
-        _require_exact_bytes("seed", seed, ED25519_PRIVATE_KEY_BYTES)
-        return cls(private_key=seed, public_key=_public_key_from_seed(seed))
+        _require_exact_bytes("seed", seed, ML_DSA_65_PRIVATE_KEY_BYTES)
+        return cls(private_key=seed, public_key=public_key_from_seed(seed))
 
     @classmethod
     def create(cls) -> Wallet:
@@ -261,7 +267,7 @@ class Wallet:
 
             unsigned = Transaction(
                 version=FORMAT_EPOCH,
-                sig_type=SIG_TYPE_ED25519,
+                sig_type=SIG_TYPE_ML_DSA_65,
                 locktime_ms=locktime_ms,
                 lockheight=lockheight,
                 inputs=tuple(Input(utxo.outpoint) for utxo in selected),
@@ -475,8 +481,6 @@ def load_keystore(path: str | Path, password: str | bytes) -> Wallet:
 
     document = _load_json_mapping(path)
     metadata = _metadata_from_keystore(document)
-    if _expect_str(document, "format") != KEYSTORE_FORMAT:
-        raise WalletError("unsupported wallet keystore format")
     if _expect_str(document, "cipher") != KEYSTORE_CIPHER:
         raise WalletError("unsupported wallet keystore cipher")
     if _expect_str(document, "kdf") != KEYSTORE_KDF:
@@ -499,7 +503,9 @@ def load_keystore(path: str | Path, password: str | bytes) -> Wallet:
         raise WalletError("wallet password is incorrect or keystore was tampered with") from exc
 
     payload = _parse_plaintext(plaintext)
-    wallet = Wallet.from_seed(_decode_hex("seed", _expect_str(payload, "seed"), 32))
+    wallet = Wallet.from_seed(
+        _decode_hex("seed", _expect_str(payload, "seed"), ML_DSA_65_PRIVATE_KEY_BYTES)
+    )
     if wallet.metadata != metadata:
         raise WalletError("keystore metadata does not match encrypted seed")
     return wallet
@@ -587,16 +593,18 @@ def utxos_to_json(utxos: Iterable[UTXO]) -> str:
 def decode_seed_hex(value: str) -> bytes:
     """Decode a 32-byte wallet seed from lowercase or uppercase hex."""
 
-    return _decode_hex("seed", value, ED25519_PRIVATE_KEY_BYTES)
-
-
-def _public_key_from_seed(seed: bytes) -> bytes:
-    return Ed25519PrivateKey.from_private_bytes(seed).public_key().public_bytes_raw()
+    return _decode_hex("seed", value, ML_DSA_65_PRIVATE_KEY_BYTES)
 
 
 def _metadata_from_keystore(document: Mapping[str, object]) -> WalletMetadata:
+    if _expect_str(document, "format") != KEYSTORE_FORMAT:
+        raise WalletError("unsupported wallet keystore format")
+    encoded_key = _expect_str(document, "public_key")
+    public_key = _decode_hex("public_key", encoded_key, ML_DSA_65_PUBLIC_KEY_BYTES)
+    if public_key.hex() != encoded_key:
+        raise WalletError("public_key must be canonical lowercase hex")
     return WalletMetadata(
-        public_key=_decode_hex("public_key", _expect_str(document, "public_key"), 32),
+        public_key=public_key,
         address=_expect_str(document, "address"),
     )
 

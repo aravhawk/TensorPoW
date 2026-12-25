@@ -15,7 +15,7 @@ from tensorpow.crypto.hash import (
     DOMAIN_POW_MATRIX_B,
     HASH_LEN_BYTES,
 )
-from tensorpow.crypto.signatures import SIG_TYPE_ED25519_BIT
+from tensorpow.crypto.signatures import SIG_TYPE_ML_DSA_65_BIT
 from tensorpow.pow.kernel import POW_MATRIX_DIM
 from tensorpow.state.utxo import EMPTY_UTXO_ROOT
 
@@ -43,8 +43,8 @@ class FruitPowHeader:
     def __post_init__(self) -> None:
         _require_u16("version", self.version)
         _require_u16("sig_type_supported", self.sig_type_supported)
-        if self.sig_type_supported & SIG_TYPE_ED25519_BIT == 0:
-            raise ValueError("sig_type_supported must include SIG_TYPE_ED25519_BIT")
+        if self.sig_type_supported != SIG_TYPE_ML_DSA_65_BIT:
+            raise ValueError("sig_type_supported must equal SIG_TYPE_ML_DSA_65_BIT")
         _require_hash_tuple("effective_parent_hashes", self.effective_parent_hashes)
         if not isinstance(self.parent_bitmap, bytes):
             raise TypeError("parent_bitmap must be bytes")
@@ -176,7 +176,7 @@ def build_challenge(
     if domain == DOMAIN_POW_CHALLENGE_FRUIT:
         header: PowHeader = FruitPowHeader(
             version=FORMAT_EPOCH,
-            sig_type_supported=SIG_TYPE_ED25519_BIT,
+            sig_type_supported=SIG_TYPE_ML_DSA_65_BIT,
             effective_parent_hashes=tuple(parent_hashes),
             latest_anchor=GENESIS_PARENT_HASH,
             tx_merkle_root=tx_merkle_root,

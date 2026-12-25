@@ -22,7 +22,12 @@ from tensorpow.codec.topology import (
     decompress_anchor_topology,
 )
 from tensorpow.crypto.hash import DOMAIN_POW_MATRIX_A, DOMAIN_POW_MATRIX_B
-from tensorpow.crypto.signatures import SIG_TYPE_ED25519_BIT, sign
+from tensorpow.crypto.signatures import (
+    SIG_TYPE_ML_DSA_65,
+    SIG_TYPE_ML_DSA_65_BIT,
+    public_key_from_seed,
+    sign,
+)
 from tensorpow.mempool.mempool import (
     FEE_FLOOR_WINDOW_FRUITS,
     Mempool,
@@ -67,8 +72,8 @@ from tensorpow.storage.rocksdb import (
 from tensorpow.tx.script import pubkey_hash
 from tensorpow.tx.transaction import Input, Output, Transaction
 
-PUB1 = bytes.fromhex("343010a1aba8774dd1e6f4f0c3349bae6824908a1e64cd638dc2ed1bc625af1d")
 PRIV1 = bytes.fromhex("cd4f7f79a2b8168f5cbeccb55d415492fd3504e52ed4fe7b02ea404fede9a40b")
+PUB1 = public_key_from_seed(PRIV1)
 PKH1 = pubkey_hash(PUB1)
 
 
@@ -302,9 +307,9 @@ def test_shard_id_and_split_threshold_boundaries() -> None:
     with pytest.raises(TypeError):
         require_shard_id(True)
 
-    # 80% of 8192 is 6553.6 bytes: 6554 meets the threshold, 6553 does not.
-    at = [ShardUtilizationSample(ROOT_SHARD_ID, 6554)] * SHARD_SPLIT_WINDOW_ANCHORS
-    below = [*at[:-1], ShardUtilizationSample(ROOT_SHARD_ID, 6553)]
+    # 80% of 65536 is 52428.8 bytes. Check both adjacent integers.
+    at = [ShardUtilizationSample(ROOT_SHARD_ID, 52429)] * SHARD_SPLIT_WINDOW_ANCHORS
+    below = [*at[:-1], ShardUtilizationSample(ROOT_SHARD_ID, 52428)]
     assert should_split(ROOT_SHARD_ID, at)
     assert not should_split(ROOT_SHARD_ID, below)
     assert not should_split(ROOT_SHARD_ID, at[:-1])
@@ -592,7 +597,7 @@ def test_checkpoint_onto_live_database_path_is_refused(tmp_path: Path) -> None:
 def _pow_header(nonce: int = 0) -> FruitPowHeader:
     return FruitPowHeader(
         version=FORMAT_EPOCH,
-        sig_type_supported=SIG_TYPE_ED25519_BIT,
+        sig_type_supported=SIG_TYPE_ML_DSA_65_BIT,
         effective_parent_hashes=(bytes([1]) * 32,),
         latest_anchor=GENESIS_PARENT_HASH,
         tx_merkle_root=bytes([2]) * 32,
@@ -616,7 +621,7 @@ def _signed_tx(utxos: tuple[UTXO, ...], *, fee: int) -> Transaction:
     outputs = (Output(sum(amounts) - fee, TEMPLATE_PKH, payload=PKH1),)
     unsigned = Transaction(
         version=FORMAT_EPOCH,
-        sig_type=0,
+        sig_type=SIG_TYPE_ML_DSA_65,
         locktime_ms=0,
         lockheight=0,
         inputs=tuple(Input(utxo.outpoint) for utxo in utxos),
@@ -624,7 +629,7 @@ def _signed_tx(utxos: tuple[UTXO, ...], *, fee: int) -> Transaction:
     )
     return Transaction(
         version=FORMAT_EPOCH,
-        sig_type=0,
+        sig_type=SIG_TYPE_ML_DSA_65,
         locktime_ms=0,
         lockheight=0,
         inputs=tuple(

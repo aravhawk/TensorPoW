@@ -145,8 +145,8 @@ The evidence object must contain:
 - `node_observations`, one signed monitor observation per unique node. Each
   observation must cover the whole testnet window, meet the minimum uptime
   threshold, include an HTTPS evidence URL, and verify under one of at least
-  three independent Ed25519 monitor public keys.
-- `monitor_logs`, signed by at least three independent Ed25519 monitor public
+  three independent ML-DSA-65 monitor public keys.
+- `monitor_logs`, signed by at least three independent ML-DSA-65 monitor public
   keys, with HTTPS log URLs, BLAKE3 content hashes, the final head anchor hash,
   the final state root, start/final anchor heights, start/final head timestamps,
   total fruits/anchors, zero split count, maximum checkpoint gap no larger than
@@ -158,7 +158,7 @@ The evidence object must contain:
   `double-spend`, `selfish-mining`, `eclipse`, `long-range`,
   `spam-fee-floor`, and `shard-fork`. Each scenario must also include at least
   one HTTPS `evidence_urls` entry, report BLAKE3 hash, start/end timestamps
-  inside the testnet window, and an Ed25519 monitor signature over the full
+  inside the testnet window, and an ML-DSA-65 monitor signature over the full
   scenario report payload.
 
 Monitor observations, monitor logs, attack reports, source-chain observations,

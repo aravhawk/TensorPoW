@@ -5,7 +5,6 @@ from __future__ import annotations
 import pytest
 
 from tensorpow.chain.blocks import (
-    MAX_FRUIT_PAYLOAD_BYTES,
     Anchor,
     BlockDecodeError,
     FeeFloorEntry,
@@ -19,7 +18,8 @@ from tensorpow.chain.blocks import (
 )
 from tensorpow.chain.headers import AnchorHeader, FruitHeader
 from tensorpow.crypto.hash import DOMAIN_SHARD_TREE, HASH_LEN_BYTES, domain_hash
-from tensorpow.crypto.signatures import SIG_TYPE_ED25519_BIT
+from tensorpow.crypto.signatures import SIG_TYPE_ML_DSA_65_BIT
+from tensorpow.limits import BASE_PAYLOAD_BYTES
 from tensorpow.mempool import ROOT_SHARD_ID, ShardTree
 from tensorpow.pow.challenge import FORMAT_EPOCH, GENESIS_PARENT_HASH
 from tensorpow.state.utxo import TEMPLATE_PKH
@@ -29,7 +29,7 @@ from tensorpow.tx.transaction import Output
 def _fruit(transactions: tuple[bytes, ...] = (b"coinbase", b"tx-1")) -> Fruit:
     header = FruitHeader(
         version=FORMAT_EPOCH,
-        sig_type_supported=SIG_TYPE_ED25519_BIT,
+        sig_type_supported=SIG_TYPE_ML_DSA_65_BIT,
         parent_selected=bytes.fromhex("11" * 32),
         parent_bitmap=b"",
         latest_anchor=bytes.fromhex("22" * 32),
@@ -75,7 +75,7 @@ def test_fruit_body_serializes_round_trips_and_rejects_bad_roots() -> None:
 
     bad_header = FruitHeader(
         version=FORMAT_EPOCH,
-        sig_type_supported=SIG_TYPE_ED25519_BIT,
+        sig_type_supported=SIG_TYPE_ML_DSA_65_BIT,
         parent_selected=bytes(32),
         parent_bitmap=b"",
         latest_anchor=bytes(32),
@@ -92,12 +92,12 @@ def test_fruit_body_rejects_empty_oversized_trailing_and_truncated_payloads() ->
     with pytest.raises(ValueError, match="coinbase"):
         _fruit(())
     with pytest.raises(ValueError, match="payload"):
-        _fruit((b"x" * (MAX_FRUIT_PAYLOAD_BYTES + 1),))
-    exact_payload = (b"x" * (MAX_FRUIT_PAYLOAD_BYTES - 4),)
-    assert fruit_payload_size_bytes(exact_payload) == MAX_FRUIT_PAYLOAD_BYTES
+        _fruit((b"x" * (BASE_PAYLOAD_BYTES + 1),))
+    exact_payload = (b"x" * (BASE_PAYLOAD_BYTES - 4),)
+    assert fruit_payload_size_bytes(exact_payload) == BASE_PAYLOAD_BYTES
     assert _fruit(exact_payload).transactions == exact_payload
     with pytest.raises(ValueError, match="payload"):
-        _fruit((b"x" * (MAX_FRUIT_PAYLOAD_BYTES - 1),))
+        _fruit((b"x" * (BASE_PAYLOAD_BYTES - 1),))
 
     serialized = _fruit().serialize()
     with pytest.raises(BlockDecodeError, match="trailing"):

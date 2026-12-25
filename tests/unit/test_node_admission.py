@@ -10,7 +10,7 @@ import pytest
 from tensorpow.chain.blocks import Fruit, tx_merkle_root
 from tensorpow.chain.headers import FruitHeader
 from tensorpow.crypto.hash import HASH_LEN_BYTES
-from tensorpow.crypto.signatures import SIG_TYPE_ED25519_BIT
+from tensorpow.crypto.signatures import SIG_TYPE_ML_DSA_65_BIT
 from tensorpow.genesis import GENESIS_CHAIN_ID_TESTNET, GenesisInputs, build_genesis_artifact
 from tensorpow.mempool import ROOT_SHARD_ID
 from tensorpow.node import TensorPowConfig, TensorPowNode
@@ -228,7 +228,7 @@ def _fruit(
     transactions = (coinbase.to_bytes(),)
     header = FruitHeader(
         version=FORMAT_EPOCH,
-        sig_type_supported=SIG_TYPE_ED25519_BIT,
+        sig_type_supported=SIG_TYPE_ML_DSA_65_BIT,
         parent_selected=bytes(HASH_LEN_BYTES) if parent is None else parent,
         parent_bitmap=b"",
         latest_anchor=latest_anchor,

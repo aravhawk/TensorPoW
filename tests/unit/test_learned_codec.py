@@ -34,13 +34,17 @@ from tensorpow.codec.template import (
     compress_tx as compress_template_tx,
 )
 from tensorpow.crypto.hash import hash_bytes
-from tensorpow.crypto.signatures import ED25519_PUBLIC_KEY_BYTES, ED25519_SIGNATURE_BYTES
+from tensorpow.crypto.signatures import (
+    ML_DSA_65_PUBLIC_KEY_BYTES,
+    ML_DSA_65_SIGNATURE_BYTES,
+    SIG_TYPE_ML_DSA_65,
+)
 from tensorpow.state.utxo import TEMPLATE_PKH, Outpoint
 from tensorpow.tx.script import pubkey_hash
 from tensorpow.tx.transaction import FORMAT_EPOCH, MAX_TX_BYTES, Input, Output, Transaction
 
-ZERO_SIGNATURE = bytes(ED25519_SIGNATURE_BYTES)
-ZERO_PUBLIC_KEY = bytes(ED25519_PUBLIC_KEY_BYTES)
+ZERO_SIGNATURE = bytes(ML_DSA_65_SIGNATURE_BYTES)
+ZERO_PUBLIC_KEY = bytes(ML_DSA_65_PUBLIC_KEY_BYTES)
 
 
 @pytest.fixture
@@ -299,7 +303,7 @@ def test_learned_codec_rejects_malformed_weight_files(tmp_path: Path) -> None:
 def _zero_heavy_tx() -> Transaction:
     return Transaction(
         version=FORMAT_EPOCH,
-        sig_type=0,
+        sig_type=SIG_TYPE_ML_DSA_65,
         locktime_ms=0,
         lockheight=0,
         inputs=(

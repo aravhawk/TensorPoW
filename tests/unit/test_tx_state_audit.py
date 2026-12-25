@@ -19,9 +19,8 @@ from tensorpow.crypto.address import (
 )
 from tensorpow.crypto.hash import derive_key, domain_hash, hash_bytes, keyed_hash
 from tensorpow.crypto.signatures import (
-    ED25519_GROUP_ORDER,
-    SIG_TYPE_ED25519,
-    SIG_TYPE_ML_DSA_RESERVED,
+    SIG_TYPE_LEGACY,
+    SIG_TYPE_ML_DSA_65,
     sign,
     verify,
     verify_batch,
@@ -94,7 +93,7 @@ CONTEXT = ScriptContext(message=MESSAGE)
 def _tx(input_count: int = 1, witness: bytes = b"") -> Transaction:
     return Transaction(
         version=FORMAT_EPOCH,
-        sig_type=SIG_TYPE_ED25519,
+        sig_type=SIG_TYPE_ML_DSA_65,
         locktime_ms=0,
         lockheight=0,
         inputs=tuple(
@@ -184,7 +183,7 @@ def test_output_template_payload_shapes() -> None:
         (TEMPLATE_MULTISIG, bytes((0, 2)) + b"".join(keys)),
         (TEMPLATE_MULTISIG, bytes((3, 2)) + b"".join(keys)),
         (TEMPLATE_MULTISIG, bytes((1, 2)) + keys[0] + keys[0]),
-        (TEMPLATE_MULTISIG, bytes((1, 16)) + b"".join(bytes([i]) * 32 for i in range(16))),
+        (TEMPLATE_MULTISIG, bytes((1, 16)) + b"".join(bytes([i]) * 1952 for i in range(16))),
         (TEMPLATE_MULTISIG, bytes((1, 2)) + keys[0]),
     )
     for template_id, payload in bad_payloads:
@@ -195,11 +194,14 @@ def test_output_template_payload_shapes() -> None:
 
 
 def test_transaction_size_and_witness_limits() -> None:
-    Input(Outpoint(bytes(32), 0), witness=bytes(TX_WITNESS_MAX_BYTES))
+    largest = (520).to_bytes(2, "little") + bytes(TX_WITNESS_MAX_BYTES - 2)
+    Input(Outpoint(bytes(32), 0), witness=largest)
+    with pytest.raises(ValueError):
+        Input(Outpoint(bytes(32), 0), witness=bytes(2049))
     with pytest.raises(ValueError):
         Input(Outpoint(bytes(32), 0), witness=bytes(TX_WITNESS_MAX_BYTES + 1))
     with pytest.raises(ValueError):
-        _tx(input_count=4, witness=bytes(TX_WITNESS_MAX_BYTES))
+        _tx(input_count=4, witness=largest)
 
 
 def test_tx_id_ignores_witnesses_and_wtx_id_commits_to_them() -> None:
@@ -621,12 +623,11 @@ def test_hash_helpers_domain_separation_and_argument_checks() -> None:
         hash_bytes("x")  # type: ignore[arg-type]
 
 
-def test_signature_malleability_and_small_order_keys_are_rejected() -> None:
+def test_noncanonical_hints_and_legacy_keys_are_rejected() -> None:
     signature = sign(MESSAGE, WALLET.private_key)
     assert verify(MESSAGE, signature, WALLET.public_key)
 
-    high_s = int.from_bytes(signature[32:], "little") + ED25519_GROUP_ORDER
-    malleated = signature[:32] + high_s.to_bytes(32, "little")
+    malleated = signature[:-1] + b"\xff"  # invalid cumulative hint count
     assert not verify(MESSAGE, malleated, WALLET.public_key)
     assert not verify(MESSAGE, signature[:-1], WALLET.public_key)
     assert not verify(MESSAGE, signature, bytes(31))
@@ -643,8 +644,8 @@ def test_signature_batch_and_dispatch() -> None:
     assert verify_batch([]) is True
     assert verify_batch([good, good]) is True
     assert verify_batch([good, bad]) is False
-    assert verify_by_sig_type(SIG_TYPE_ED25519, *good) is True
-    assert verify_by_sig_type(SIG_TYPE_ML_DSA_RESERVED, *good) is False
+    assert verify_by_sig_type(SIG_TYPE_ML_DSA_65, *good) is True
+    assert verify_by_sig_type(SIG_TYPE_LEGACY, *good) is False
     with pytest.raises(TypeError):
         verify_by_sig_type(False, *good)
     with pytest.raises(TypeError):
@@ -737,7 +738,7 @@ def test_wallet_sign_transaction_requires_matching_spent_utxos() -> None:
     first, second = _utxo(1, 5), _utxo(2, 7)
     unsigned = Transaction(
         version=FORMAT_EPOCH,
-        sig_type=SIG_TYPE_ED25519,
+        sig_type=SIG_TYPE_ML_DSA_65,
         locktime_ms=0,
         lockheight=0,
         inputs=(Input(first.outpoint), Input(second.outpoint)),

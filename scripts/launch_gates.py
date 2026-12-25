@@ -19,8 +19,8 @@ from tensorpow.chain.blocks import BlockDecodeError, Fruit
 from tensorpow.chain.headers import HeaderDecodeError
 from tensorpow.crypto.hash import HASH_LEN_BYTES, hash_bytes
 from tensorpow.crypto.signatures import (
-    ED25519_PUBLIC_KEY_BYTES,
-    ED25519_SIGNATURE_BYTES,
+    ML_DSA_65_PUBLIC_KEY_BYTES,
+    ML_DSA_65_SIGNATURE_BYTES,
     sign,
     verify,
 )
@@ -1029,8 +1029,8 @@ def _require_signature(
     domain: bytes,
     payload: Mapping[str, object],
 ) -> str:
-    public_key = _require_hex_bytes(document, "monitor_public_key", ED25519_PUBLIC_KEY_BYTES)
-    signature = _require_hex_bytes(document, "signature", ED25519_SIGNATURE_BYTES)
+    public_key = _require_hex_bytes(document, "monitor_public_key", ML_DSA_65_PUBLIC_KEY_BYTES)
+    signature = _require_hex_bytes(document, "signature", ML_DSA_65_SIGNATURE_BYTES)
     if not verify(_signature_message(domain, payload), signature, public_key):
         raise LaunchGateError("signed launch-gate evidence has an invalid signature")
     return public_key.hex()
@@ -1082,8 +1082,7 @@ def _require_founder_record(
     if not isinstance(founder, Mapping):
         raise LaunchGateError("founder must be an object")
     founder_mapping = cast(Mapping[str, object], founder)
-    public_key_hex = _require_hash_hex(founder_mapping, "public_key")
-    public_key = bytes.fromhex(public_key_hex)
+    public_key = _require_hex_bytes(founder_mapping, "public_key", ML_DSA_65_PUBLIC_KEY_BYTES)
     if founder_pubkey_hash(public_key) != expected_pubkey_hash:
         raise LaunchGateError("founder public_key does not match committed pubkey hash")
     if _require_hash_hex(founder_mapping, "pubkey_hash") != expected_pubkey_hash.hex():

@@ -11,7 +11,7 @@ from time import perf_counter
 
 import torch
 
-from tensorpow.crypto.signatures import SIG_TYPE_ED25519_BIT
+from tensorpow.crypto.signatures import SIG_TYPE_ML_DSA_65_BIT
 from tensorpow.pow.challenge import (
     FORMAT_EPOCH,
     GENESIS_PARENT_HASH,
@@ -46,7 +46,7 @@ def main() -> int:
 
     header = FruitPowHeader(
         version=FORMAT_EPOCH,
-        sig_type_supported=SIG_TYPE_ED25519_BIT,
+        sig_type_supported=SIG_TYPE_ML_DSA_65_BIT,
         effective_parent_hashes=(GENESIS_PARENT_HASH,),
         latest_anchor=GENESIS_PARENT_HASH,
         tx_merkle_root=GENESIS_PARENT_HASH,

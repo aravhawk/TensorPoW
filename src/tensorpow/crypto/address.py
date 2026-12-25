@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Final
 
 from tensorpow.crypto.hash import DOMAIN_ADDRESS, HASH_LEN_BYTES, domain_hash
+from tensorpow.crypto.signatures import ML_DSA_65_PUBLIC_KEY_BYTES
 
 HRP: Final[str] = "tsc"
 BECH32M_CONST: Final[int] = 0x2BC830A3
@@ -13,7 +14,7 @@ CHARSET: Final[str] = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
 CHARSET_INDEX: Final[dict[str, int]] = {char: index for index, char in enumerate(CHARSET)}
 CHECKSUM_LENGTH: Final[int] = 6
 MAX_BECH32_LENGTH: Final[int] = 90
-PUBKEY_BYTES: Final[int] = 32
+PUBKEY_BYTES: Final[int] = ML_DSA_65_PUBLIC_KEY_BYTES
 
 
 @dataclass(eq=False)
@@ -34,14 +35,19 @@ class AddressDecodeError(ValueError):
 
 
 def pubkey_to_address(pubkey: bytes) -> str:
-    """Encode an Ed25519 public key as a Tensorcoin address."""
+    """Encode an ML-DSA-65 public key as a Tensorcoin address."""
 
+    digest = pubkey_hash(pubkey)
+    return _bech32m_encode(HRP, _convertbits(digest, 8, 5, pad=True))
+
+
+def pubkey_hash(pubkey: bytes) -> bytes:
+    """Hash the exact FIPS 204 public encoding, without a container or length prefix."""
     if not isinstance(pubkey, bytes):
         raise TypeError("pubkey must be bytes")
     if len(pubkey) != PUBKEY_BYTES:
         raise ValueError(f"pubkey must be {PUBKEY_BYTES} bytes")
-    pubkey_hash = domain_hash(DOMAIN_ADDRESS, pubkey)
-    return _bech32m_encode(HRP, _convertbits(pubkey_hash, 8, 5, pad=True))
+    return domain_hash(DOMAIN_ADDRESS, pubkey)
 
 
 def address_to_pubkey_hash(address: str) -> bytes:

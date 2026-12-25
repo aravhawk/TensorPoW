@@ -31,7 +31,7 @@ from tensorpow.consensus.rewards import (
     reward_pools,
 )
 from tensorpow.crypto.hash import HASH_LEN_BYTES, hash_bytes
-from tensorpow.crypto.signatures import SIG_TYPE_ED25519_BIT
+from tensorpow.crypto.signatures import SIG_TYPE_ML_DSA_65_BIT
 from tensorpow.genesis import GENESIS_CHAIN_ID_TESTNET, GenesisInputs, build_genesis_artifact
 from tensorpow.mempool import ROOT_SHARD_ID, ShardTree, child_shard_ids
 from tensorpow.node import TensorPowConfig, TensorPowNode, write_default_config
@@ -1421,7 +1421,7 @@ def _fruit(
 ) -> Fruit:
     header = FruitHeader(
         version=FORMAT_EPOCH,
-        sig_type_supported=SIG_TYPE_ED25519_BIT,
+        sig_type_supported=SIG_TYPE_ML_DSA_65_BIT,
         parent_selected=parent_selected,
         parent_bitmap=b"",
         latest_anchor=latest_anchor,
