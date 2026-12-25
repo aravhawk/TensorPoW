@@ -7,13 +7,9 @@ Repository instructions for AI coding agents and contributors working on `aravha
 - Source code lives in `src/`, tests in `tests/`, scripts in `scripts/`, and protocol specification in `PROTOCOL_SPEC.md`
 
 ## Verification Commands
-Run these before opening or updating any pull request:
-
-```bash
-uv run pytest
-uv run ruff check src tests
-uv run mypy src scripts
-```
+Before opening or updating a PR, run the [locked CI commands](README.md#verification)
+and the determinism checks for available backends. Keep that list in sync with
+`.github/workflows/pr-ci-jobs.yml`, `ci.yml` and `determinism.yml`.
 
 ## Standing Boundaries
 - Never commit plaintext secrets, `.env` files, or local credentials.

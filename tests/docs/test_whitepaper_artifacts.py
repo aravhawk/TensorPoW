@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -55,16 +56,21 @@ def test_whitepaper_contains_protocol_sections_and_test_evidence() -> None:
         assert token not in text
 
 
-def test_whitepaper_hash_artifact_is_reproducible() -> None:
-    subprocess.run([sys.executable, str(SCRIPT_PATH)], cwd=ROOT, check=True)
+def test_whitepaper_hash_artifact_is_reproducible(tmp_path: Path) -> None:
+    for path in (SOURCE_PATH, SCRIPT_PATH, TYPST_PATH):
+        shutil.copy(path, tmp_path)
+    subprocess.run([sys.executable, str(tmp_path / SCRIPT_PATH.name)], cwd=ROOT, check=True)
 
-    normalized = NORMALIZED_PATH.read_bytes()
+    normalized = (tmp_path / NORMALIZED_PATH.name).read_bytes()
+    assert normalized == SOURCE_PATH.read_bytes()
+    for path in (HASH_PATH, PDF_PATH, PDF_HASH_PATH):
+        assert (tmp_path / path.name).read_bytes() == path.read_bytes()
     digest = blake3(normalized).hexdigest()
     assert HASH_PATH.read_text(encoding="utf-8") == (f"{NORMALIZED_PATH.name}  blake3  {digest}\n")
     pdf_digest = blake3(PDF_PATH.read_bytes()).hexdigest()
     assert PDF_PATH.read_bytes().startswith(b"%PDF-1.4")
     assert PDF_HASH_PATH.read_text(encoding="utf-8") == f"{PDF_PATH.name}  blake3  {pdf_digest}\n"
-    typst = TYPST_PATH.read_text(encoding="utf-8")
+    typst = (tmp_path / TYPST_PATH.name).read_text(encoding="utf-8")
     assert typst.startswith("#let") or typst.startswith("#set")
     assert "TensorPoW" in typst
 

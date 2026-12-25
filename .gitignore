@@ -43,3 +43,7 @@ LOCK
 MANIFEST-*
 CURRENT
 OPTIONS-*
+
+# Rebuilt by docs/whitepaper/build_whitepaper.py
+/docs/whitepaper/tensorpow.normalized.md
+/docs/whitepaper/tensorpow.html
