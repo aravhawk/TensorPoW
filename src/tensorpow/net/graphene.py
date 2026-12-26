@@ -243,24 +243,26 @@ def _matching_mempool_candidates(
     mempool: Mempool,
 ) -> dict[bytes, _CandidateTx] | None:
     candidates: dict[bytes, _CandidateTx] = {}
-    max_candidates = sketch.tx_count + sketch.iblt_cell_count
+    # Only advertised IDs can fill a slot. Unrelated Bloom hits would otherwise
+    # consume the IBLT's difference capacity even when every transaction is local.
+    advertised = set(sketch.ordered_short_ids)
     for entry in mempool.entries():
         candidate = _candidate_from_entry(entry)
         if candidate is None:
             return None
-        if not _bloom_contains(candidate.tx_id, bloom=sketch.bloom, bloom_bits=sketch.bloom_bits):
-            continue
         short_id = _short_id(
             candidate.tx_id,
             width=sketch.short_id_bytes,
             salt=sketch.short_id_salt,
         )
+        if short_id not in advertised:
+            continue
+        if not _bloom_contains(candidate.tx_id, bloom=sketch.bloom, bloom_bits=sketch.bloom_bits):
+            continue
         existing = candidates.get(short_id)
         if existing is not None and existing.tx_id != candidate.tx_id:
             return None
         candidates[short_id] = candidate
-        if len(candidates) > max_candidates:
-            return None
     return candidates
 
 

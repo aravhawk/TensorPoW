@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from os import PathLike
 from pathlib import Path
 from typing import Final, Literal
+from zipfile import BadZipFile
 
 import numpy as np
 import torch
@@ -98,7 +99,10 @@ def load_weights(
         raise LearnedCodecError(f"learned codec weights file not found: {weights_path}")
 
     try:
-        with np.load(weights_path, allow_pickle=False) as archive:
+        archive = np.load(weights_path, allow_pickle=False)
+        if not isinstance(archive, np.lib.npyio.NpzFile):
+            raise LearnedCodecError("learned codec weights must be an NPZ archive")
+        with archive:
             if WEIGHTS_POSITION_PRIOR_KEY not in archive.files:
                 raise LearnedCodecError("learned codec weights missing position_prior")
             position_prior = archive[WEIGHTS_POSITION_PRIOR_KEY]
@@ -107,14 +111,18 @@ def load_weights(
                 if WEIGHTS_FALLBACK_PRIOR_KEY in archive.files
                 else np.array(INT8_MIN_VALUE, dtype=np.int8)
             )
+            if not isinstance(position_prior, np.ndarray) or not isinstance(
+                fallback_prior, np.ndarray
+            ):
+                raise LearnedCodecError("learned codec priors must be NumPy arrays")
             weights = _weights_from_arrays(position_prior, fallback_prior)
             _enforce_weights_hash(weights, expected_weights_hash)
             return weights
     except OSError as exc:
         raise LearnedCodecError("learned codec weights file is unreadable") from exc
-    except ValueError as exc:
-        if isinstance(exc, LearnedCodecError):
-            raise
+    except LearnedCodecError:
+        raise
+    except (BadZipFile, EOFError, ValueError) as exc:
         raise LearnedCodecError("learned codec weights file is malformed") from exc
 
 
