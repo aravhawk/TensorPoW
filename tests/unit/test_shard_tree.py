@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from unittest.mock import patch
+
 import pytest
 
+import tensorpow.mempool.shard_tree as shard_tree
 from tensorpow.mempool import (
     MAX_FRUIT_PAYLOAD_BYTES,
     ROOT_SHARD_ID,
@@ -20,6 +23,7 @@ from tensorpow.mempool import (
     apply_merge,
     apply_operations,
     apply_split,
+    child_shard_ids,
     encode_shard_id,
     require_shard_id,
     require_sibling_shards,
@@ -147,6 +151,20 @@ def test_apply_merge_and_concurrent_independent_updates() -> None:
         encode_shard_id(3, 1),
         encode_shard_id(3, 5),
     )
+
+
+@pytest.mark.determinism
+def test_batch_uses_updated_leaves_and_validates_only_the_final_partition() -> None:
+    tree = ShardTree()
+    left, right = child_shard_ids(ROOT_SHARD_ID)
+    expected = (right, *child_shard_ids(left))
+    with patch.object(
+        shard_tree, "_validate_leaf_partition", wraps=shard_tree._validate_leaf_partition
+    ) as validate:
+        update = apply_operations(tree, (ShardSplit(ROOT_SHARD_ID), ShardSplit(left)))
+
+    assert update.tree.leaf_shard_ids == expected
+    validate.assert_called_once_with(expected)
 
 
 def test_same_parent_conflicts_are_queued() -> None:

@@ -255,24 +255,36 @@ def apply_split(tree: ShardTree, shard_id: ShardId) -> ShardTree:
     """Return a new tree with ``shard_id`` replaced by its two child leaves."""
 
     _require_tree(tree)
+    leaves = set(tree.leaf_shard_ids)
+    _split_leaf(leaves, shard_id)
+    return ShardTree(tuple(sorted(leaves)))
+
+
+def _split_leaf(leaves: set[ShardId], shard_id: ShardId) -> None:
     require_shard_id(shard_id)
-    if shard_id not in tree.leaf_set:
+    if shard_id not in leaves:
         raise ValueError("shard_id is not a leaf")
     children = child_shard_ids(shard_id)
-    leaves = tuple(sorted((tree.leaf_set - {shard_id}) | set(children)))
-    return ShardTree(leaves)
+    leaves.remove(shard_id)
+    leaves.update(children)
 
 
 def apply_merge(tree: ShardTree, siblings: tuple[ShardId, ShardId]) -> ShardTree:
     """Return a new tree with sibling leaves replaced by their parent."""
 
     _require_tree(tree)
+    leaves = set(tree.leaf_shard_ids)
+    _merge_leaves(leaves, siblings)
+    return ShardTree(tuple(sorted(leaves)))
+
+
+def _merge_leaves(leaves: set[ShardId], siblings: tuple[ShardId, ShardId]) -> None:
     left, right = require_sibling_shards(siblings)
-    if left not in tree.leaf_set or right not in tree.leaf_set:
+    if left not in leaves or right not in leaves:
         raise ValueError("siblings must both be leaves")
-    parent = parent_shard_id(left)
-    leaves = tuple(sorted((tree.leaf_set - {left, right}) | {parent}))
-    return ShardTree(leaves)
+    leaves.remove(left)
+    leaves.remove(right)
+    leaves.add(parent_shard_id(left))
 
 
 def apply_operations(
@@ -285,7 +297,12 @@ def apply_operations(
     if not isinstance(operations, Sequence):
         raise TypeError("operations must be a sequence")
 
-    next_tree = tree
+    if not operations:
+        return ShardTreeUpdate(tree=tree, applied=(), queued=())
+
+    # Each checked split or merge preserves the partition. Only the final tree
+    # needs canonical ordering and a full partition check.
+    leaves = set(tree.leaf_shard_ids)
     used_parents: set[ShardId] = set()
     applied: list[ShardTreeOperation] = []
     queued: list[ShardTreeOperation] = []
@@ -295,9 +312,13 @@ def apply_operations(
             queued.append(operation)
             continue
         used_parents.add(parent)
-        next_tree = _apply_operation(next_tree, operation)
+        if isinstance(operation, ShardSplit):
+            _split_leaf(leaves, operation.shard_id)
+        else:
+            _merge_leaves(leaves, operation.siblings)
         applied.append(operation)
 
+    next_tree = ShardTree(tuple(sorted(leaves)))
     return ShardTreeUpdate(tree=next_tree, applied=tuple(applied), queued=tuple(queued))
 
 
@@ -389,14 +410,6 @@ def _operation_parent(operation: ShardTreeOperation) -> ShardId:
     if isinstance(operation, ShardMerge):
         left, _right = operation.siblings
         return parent_shard_id(left)
-    raise TypeError("operation must be ShardSplit or ShardMerge")
-
-
-def _apply_operation(tree: ShardTree, operation: ShardTreeOperation) -> ShardTree:
-    if isinstance(operation, ShardSplit):
-        return apply_split(tree, operation.shard_id)
-    if isinstance(operation, ShardMerge):
-        return apply_merge(tree, operation.siblings)
     raise TypeError("operation must be ShardSplit or ShardMerge")
 
 
