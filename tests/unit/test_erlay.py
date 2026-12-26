@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from unittest.mock import patch
+
 import pytest
 
 from tensorpow.crypto.hash import HASH_LEN_BYTES
 from tensorpow.mempool import ROOT_SHARD_ID, child_shard_ids
+from tensorpow.net import erlay
 from tensorpow.net.erlay import (
     CODEC_ERLAY,
     ERLAY_FIELD_BITS,
@@ -68,6 +71,15 @@ def test_mostly_same_mempools_converge_with_diff_sized_payload() -> None:
     assert tx_ids_b | set(tx_ids_needed_by_b) == expected_union
     assert erlay_payload_bytes <= diff_count * 64
     assert erlay_payload_bytes < full_inventory_bytes // 10
+
+
+def test_decode_does_not_retry_parent_splits() -> None:
+    # The first three seeds each split off one ID from the remaining set.
+    ids = (1, 2, 3, 4)
+    sketch = ErlaySketch.from_short_ids(ROOT_SHARD_ID, ids, capacity=4)
+    with patch.object(erlay, "_poly_trace_mod", wraps=erlay._poly_trace_mod) as trace:
+        assert sketch.decode_short_ids() == ids
+    assert trace.call_count == 3
 
 
 def test_sketch_bytes_are_deterministic_and_peer_order_independent() -> None:
