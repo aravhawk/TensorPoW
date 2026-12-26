@@ -497,11 +497,11 @@ def _splits_into_linear_factors(polynomial: tuple[int, ...]) -> bool:
     identity = _poly_mod((0, 1), polynomial)
     frobenius = identity
     for _ in range(ERLAY_FIELD_BITS):
-        frobenius = _poly_mul_mod(frobenius, frobenius, polynomial)
+        frobenius = _poly_square_mod(frobenius, polynomial)
     return frobenius == identity
 
 
-def _split_linear_roots(polynomial: tuple[int, ...]) -> tuple[int, ...]:
+def _split_linear_roots(polynomial: tuple[int, ...], first_attempt: int = 1) -> tuple[int, ...]:
     polynomial = _poly_make_monic(polynomial)
     degree = _poly_degree(polynomial)
     if degree == 0:
@@ -509,7 +509,7 @@ def _split_linear_roots(polynomial: tuple[int, ...]) -> tuple[int, ...]:
     if degree == 1:
         return (_field_div(polynomial[0], polynomial[1]),)
 
-    for attempt in range(1, _MAX_SPLIT_ATTEMPTS + 1):
+    for attempt in range(first_attempt, _MAX_SPLIT_ATTEMPTS + 1):
         seed = (attempt * _SPLIT_SEED_STEP) & _FIELD_MASK
         if seed == 0:
             continue
@@ -520,16 +520,20 @@ def _split_linear_roots(polynomial: tuple[int, ...]) -> tuple[int, ...]:
             quotient, remainder = _poly_divmod(polynomial, factor)
             if remainder != (0,):
                 raise ErlaySketchError("Erlay polynomial factorization failed")
-            return _split_linear_roots(factor) + _split_linear_roots(quotient)
+            # Earlier traces were constant on all roots. This trace is constant
+            # on each child, so neither child can split with any seed tried so far.
+            return _split_linear_roots(factor, attempt + 1) + _split_linear_roots(
+                quotient, attempt + 1
+            )
     raise ErlaySketchError("Erlay sketch polynomial did not split")
 
 
 def _poly_trace_mod(base: tuple[int, ...], modulus: tuple[int, ...]) -> tuple[int, ...]:
-    result: tuple[int, ...] = (0,)
     value = _poly_mod(base, modulus)
-    for _ in range(ERLAY_FIELD_BITS):
+    result = value
+    for _ in range(1, ERLAY_FIELD_BITS):
+        value = _poly_square_mod(value, modulus)
         result = _poly_add(result, value)
-        value = _poly_mul_mod(value, value, modulus)
     return result
 
 
@@ -543,28 +547,13 @@ def _poly_add(left: tuple[int, ...], right: tuple[int, ...]) -> tuple[int, ...]:
     )
 
 
-def _poly_mul(left: tuple[int, ...], right: tuple[int, ...]) -> tuple[int, ...]:
-    if left == (0,) or right == (0,):
-        return (0,)
-    result = [0] * (len(left) + len(right) - 1)
-    for left_index, left_coefficient in enumerate(left):
-        if left_coefficient == 0:
-            continue
-        for right_index, right_coefficient in enumerate(right):
-            if right_coefficient != 0:
-                result[left_index + right_index] ^= _field_mul(
-                    left_coefficient,
-                    right_coefficient,
-                )
-    return _poly_trim(tuple(result))
-
-
-def _poly_mul_mod(
-    left: tuple[int, ...],
-    right: tuple[int, ...],
-    modulus: tuple[int, ...],
-) -> tuple[int, ...]:
-    return _poly_mod(_poly_mul(left, right), modulus)
+def _poly_square_mod(value: tuple[int, ...], modulus: tuple[int, ...]) -> tuple[int, ...]:
+    # In characteristic two the cross terms cancel, leaving only even powers.
+    square = [0] * (2 * len(value) - 1)
+    for index, coefficient in enumerate(value):
+        if coefficient:
+            square[2 * index] = _field_mul(coefficient, coefficient)
+    return _poly_mod(tuple(square), modulus)
 
 
 def _poly_mod(value: tuple[int, ...], modulus: tuple[int, ...]) -> tuple[int, ...]:
@@ -725,6 +714,8 @@ def _field_pow(value: int, exponent: int) -> int:
 
 def _field_inv(value: int) -> int:
     _require_field_element("value", value, allow_zero=False)
+    if value == 1:
+        return 1
     return _field_pow(value, (1 << ERLAY_FIELD_BITS) - 2)
 
 
