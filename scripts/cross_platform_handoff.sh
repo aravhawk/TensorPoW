@@ -3,19 +3,19 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-TensorPoW Mac mini handoff runner
+TensorPoW macOS handoff runner
 
 Usage:
-  scripts/mac_mini_handoff.sh quick --cuda-host USER@HOST [options]
-  scripts/mac_mini_handoff.sh launch-soak --cuda-host USER@HOST [options]
-  scripts/mac_mini_handoff.sh check-soak --cuda-host USER@HOST [options]
-  scripts/mac_mini_handoff.sh cancel-soak --cuda-host USER@HOST [options]
+  scripts/cross_platform_handoff.sh quick --cuda-host USER@HOST [options]
+  scripts/cross_platform_handoff.sh launch-soak --cuda-host USER@HOST [options]
+  scripts/cross_platform_handoff.sh check-soak --cuda-host USER@HOST [options]
+  scripts/cross_platform_handoff.sh cancel-soak --cuda-host USER@HOST [options]
 
 Options:
-  --cuda-host HOST        SSH target for the CUDA PC, e.g. aravhawk@192.168.1.50
-  --remote-dir DIR        Remote TensorPoW checkout directory (default: ~/tensorpow)
-  --python PATH           Local conda Python (default: /opt/anaconda3/bin/python)
-  --remote-python PATH    Remote conda Python (default: /home/aravhawk/anaconda3/bin/python)
+  --cuda-host HOST        SSH target for the CUDA PC, e.g. USER@HOST
+  --remote-dir DIR        Remote TensorPoW checkout directory (default: tensorpow under remote home)
+  --python PATH           Local Python (default: python3 on PATH)
+  --remote-python PATH    Remote Python (default: python3 on remote PATH)
   --run-id ID             Artifact id (default: UTC timestamp)
   --skip-install          Do not run pip install -e ".[dev]" locally/remotely
   --skip-uv-lock          Skip uv lock --check when uv is not installed
@@ -132,7 +132,7 @@ require_cuda_args() {
 
 local_install() {
   if [[ "$INSTALL" -eq 1 ]]; then
-    log "Installing local editable package in the active conda environment"
+    log "Installing local editable package in the selected Python environment"
     run_cmd "$PYTHON" -m pip install -e ".[dev]"
   fi
 }
@@ -176,6 +176,7 @@ sync_to_cuda() {
   log "Syncing repo to CUDA PC: $CUDA_HOST:$REMOTE_DIR"
   ssh_run "mkdir -p $REMOTE_DIR"
   run_cmd rsync -az --delete \
+    --exclude ".venv/" \
     --exclude ".git/" \
     --exclude ".mypy_cache/" \
     --exclude ".pytest_cache/" \
@@ -325,14 +326,14 @@ quick() {
   remote_gates
   remote_bounded_smoke
   compare_bounded_smokes
-  log "Quick Mac mini + CUDA handoff verification passed"
+  log "Quick macOS + CUDA handoff verification passed"
 }
 
 launch_soak() {
   require_command tmux
   require_cuda_args
   sync_to_cuda
-  log "Launching final six-hour soak on Mac mini and CUDA PC"
+  log "Launching final six-hour soak on macOS and CUDA PC"
   if tmux has-session -t tensorpow-soak-mac 2>/dev/null; then
     fail "tmux session tensorpow-soak-mac already exists"
   fi
@@ -358,7 +359,7 @@ rm -f final_check/soak-6h.pid final_check/soak-6h.log final_check/soak-6h.exit f
 rm -rf final_check/soak-6h-data
 nohup bash -lc 'echo \$\$ > final_check/soak-6h.pid; PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src CUDA_VISIBLE_DEVICES=0 $REMOTE_PYTHON scripts/soak_test.py --duration-hours 6 --platform ubuntu-x86-cpu:cpu --platform ubuntu-x86-cuda:cuda --data-dir final_check/soak-6h-data --report final_check/soak-6h.json --json > final_check/soak-6h.log 2>&1; echo \$? > final_check/soak-6h.exit' >/dev/null 2>&1 &
 "
-  log "Six-hour soak launched. Later run: scripts/mac_mini_handoff.sh check-soak --cuda-host $CUDA_HOST"
+  log "Six-hour soak launched. Later run: scripts/cross_platform_handoff.sh check-soak --cuda-host $CUDA_HOST"
 }
 
 check_soak() {
@@ -430,9 +431,9 @@ REPO_DIR="$(repo_root)"
 cd "$REPO_DIR"
 
 CUDA_HOST=""
-REMOTE_DIR="${TENSORPOW_REMOTE_DIR:-~/tensorpow}"
-PYTHON="${TENSORPOW_PYTHON:-/opt/anaconda3/bin/python}"
-REMOTE_PYTHON="${TENSORPOW_REMOTE_PYTHON:-/home/aravhawk/anaconda3/bin/python}"
+REMOTE_DIR="${TENSORPOW_REMOTE_DIR:-tensorpow}"
+PYTHON="${TENSORPOW_PYTHON:-$(command -v python3 || true)}"
+REMOTE_PYTHON="${TENSORPOW_REMOTE_PYTHON:-python3}"
 RUN_ID="${TENSORPOW_RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)}"
 INSTALL=1
 RUN_UV_LOCK=1
