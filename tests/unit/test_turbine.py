@@ -6,6 +6,7 @@ from dataclasses import replace
 
 import pytest
 
+import tensorpow.net.turbine as turbine
 from tensorpow.crypto.hash import hash_bytes
 from tensorpow.net.turbine import (
     TURBINE_DATA_SHARDS,
@@ -32,6 +33,21 @@ def test_reed_solomon_chunks_round_trip_with_parity_loss() -> None:
     assert len(chunks) == TURBINE_DATA_SHARDS + TURBINE_PARITY_SHARDS
     assert {chunk.index for chunk in chunks} == set(range(24))
     assert recovered == payload
+
+
+def test_complete_data_shards_skip_erasure_recovery(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = _payload(17)
+    chunks = encode_payload(payload)
+    data = chunks[:TURBINE_DATA_SHARDS]
+
+    def unexpected_decode(*args: object, **kwargs: object) -> None:
+        pytest.fail("complete data shards need no Reed-Solomon decoding")
+
+    monkeypatch.setattr(turbine.RSCodec, "decode", unexpected_decode)
+    assert decode_payload(data) == payload
+    assert decode_payload(tuple(reversed(chunks))) == payload
+    with pytest.raises(ValueError, match="does not match recovered payload"):
+        decode_payload((*data[:-1], replace(data[-1], data=b"\x00\x01")))
 
 
 def test_reed_solomon_rejects_malformed_or_corrupt_chunks() -> None:
