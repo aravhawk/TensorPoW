@@ -375,12 +375,13 @@ class TensorPowNode:
         self.store = RocksDBStore(config.data_dir / "rocksdb")
         try:
             _require_consensus_rules_version(self.store)
-        except Exception:
+            self.shard_tree = self.store.get_shard_tree() or ShardTree()
+            self.utxo_set = UTXOSet(self.store.utxos())
+            self.mempool = self._rebuild_mempool(self.store.mempool_txs())
+            self._ensure_kind_index()
+        except BaseException:
             self.store.close()
             raise
-        self.shard_tree = self.store.get_shard_tree() or ShardTree()
-        self.utxo_set = UTXOSet(self.store.utxos())
-        self.mempool = self._rebuild_mempool(self.store.mempool_txs())
         self.network_node: LibP2PNode | None = None
         self._fruit_dag_cache: BlockDAG | None = None
         self._branch_state_cache: OrderedDict[bytes, _AnchorBranchState] = OrderedDict()
@@ -388,7 +389,6 @@ class TensorPowNode:
         self._pending_by_fruit: dict[bytes, set[bytes]] = {}
         self._pending_anchor_bytes = 0
         self._pending_sequence = 0
-        self._ensure_kind_index()
         self._running = False
         self._stop_event = asyncio.Event()
 

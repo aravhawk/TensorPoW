@@ -6,10 +6,12 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from shutil import rmtree
+from tempfile import mkdtemp
 from time import perf_counter
 from typing import Final, Literal, cast
+from uuid import uuid4
 
-from rocksdict import Checkpoint, Options, Rdict, WriteBatch
+from rocksdict import Checkpoint, ColumnFamily, Options, Rdict, WriteBatch
 
 from tensorpow.chain.blocks import Anchor, Fruit
 from tensorpow.chain.headers import AnchorHeader, FruitHeader
@@ -142,15 +144,20 @@ class RocksDBStore:
         self._options = _default_options()
         column_options: dict[str, Options] = dict.fromkeys(STORAGE_COLUMNS, self._options)
         self._db = Rdict(str(self.path), self._options, column_families=column_options)
-        self._columns = {column: self._db.get_column_family(column) for column in STORAGE_COLUMNS}
-        self._handles = {
-            column: self._db.get_column_family_handle(column) for column in STORAGE_COLUMNS
-        }
-        existing_format = self.get(COLUMN_DAG, STORAGE_META_KEY)
-        if existing_format is None:
-            self.put(COLUMN_DAG, STORAGE_META_KEY, STORAGE_FORMAT_BYTES)
-        elif existing_format != STORAGE_FORMAT_BYTES:
-            raise StorageError("unsupported TensorPoW storage format")
+        self._columns: dict[StorageColumn, Rdict] = {}
+        self._handles: dict[StorageColumn, ColumnFamily] = {}
+        try:
+            for column in STORAGE_COLUMNS:
+                self._columns[column] = self._db.get_column_family(column)
+                self._handles[column] = self._db.get_column_family_handle(column)
+            existing_format = self.get(COLUMN_DAG, STORAGE_META_KEY)
+            if existing_format is None:
+                self.put(COLUMN_DAG, STORAGE_META_KEY, STORAGE_FORMAT_BYTES)
+            elif existing_format != STORAGE_FORMAT_BYTES:
+                raise StorageError("unsupported TensorPoW storage format")
+        except BaseException:
+            self.close()
+            raise
 
     @classmethod
     def repair(cls, path: str | Path) -> None:
@@ -259,18 +266,42 @@ class RocksDBStore:
         """Create a physical RocksDB checkpoint and return its path."""
 
         target = Path(checkpoint_path)
-        if target.exists():
-            if not replace:
-                raise FileExistsError("checkpoint path already exists")
-            if self.path.resolve().is_relative_to(target.resolve()):
-                raise ValueError("checkpoint path must not contain the live database")
-            if target.is_dir():
-                rmtree(target)
-            else:
-                target.unlink()
-        target.parent.mkdir(parents=True, exist_ok=True)
+        if not target.exists():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            self.flush(sync=True)
+            Checkpoint(self._db).create_checkpoint(str(target))
+            return target
+
+        if not replace:
+            raise FileExistsError("checkpoint path already exists")
+        live = self.path.resolve()
+        resolved = target.resolve()
+        if live.is_relative_to(resolved) or resolved.is_relative_to(live):
+            raise ValueError("checkpoint path must not overlap the live database")
+
         self.flush(sync=True)
-        Checkpoint(self._db).create_checkpoint(str(target))
+        # Stage on the same filesystem so publication and rollback use renames.
+        staging = Path(mkdtemp(dir=target.parent, prefix=".checkpoint-"))
+        new = staging / "new"
+        previous = staging / "previous"
+        keep_previous = False
+        try:
+            Checkpoint(self._db).create_checkpoint(str(new))
+            target.rename(previous)
+            keep_previous = True
+            try:
+                new.rename(target)
+            except BaseException:
+                previous.rename(target)
+                keep_previous = False
+                raise
+        except BaseException as error:
+            if keep_previous:
+                error.add_note(f"Previous checkpoint retained at {previous}")
+            else:
+                rmtree(staging)
+            raise
+        rmtree(staging)
         return target
 
     def put_header(self, block_hash: bytes, header: FruitHeader | AnchorHeader) -> None:
@@ -383,10 +414,10 @@ class RocksDBStore:
         return None if data is None else int.from_bytes(_require_len(data, U64_BYTES), "little")
 
     def benchmark_writes(self, write_count: int = BENCHMARK_WRITE_COUNT) -> WriteBenchmarkResult:
-        """Run a deterministic batched write-throughput benchmark."""
+        """Benchmark batched writes using a separate key prefix for each run."""
 
         _require_positive_int("write_count", write_count)
-        key_prefix = b"bench:"
+        key_prefix = b"bench:" + uuid4().bytes
         batch = StorageBatch(
             puts=tuple(
                 BatchPut(
@@ -399,16 +430,13 @@ class RocksDBStore:
         )
         start = perf_counter()
         self.write_batch(batch)
-        self.flush(sync=True)
-        elapsed = perf_counter() - start
-        self.write_batch(
-            StorageBatch(
-                deletes=tuple(
-                    BatchDelete(COLUMN_DAG, key_prefix + index.to_bytes(U32_BYTES, "little"))
-                    for index in range(write_count)
-                )
+        try:
+            self.flush(sync=True)
+            elapsed = perf_counter() - start
+        finally:
+            self.write_batch(
+                StorageBatch(deletes=tuple(BatchDelete(put.column, put.key) for put in batch.puts))
             )
-        )
         return WriteBenchmarkResult(
             writes=write_count,
             elapsed_seconds=elapsed,
