@@ -106,6 +106,26 @@ def test_siblings_merge_after_long_quiet_window_with_max_floor() -> None:
     assert merged.fee_floors[ROOT_SHARD_ID] == next_fee_floor(max(left_floor, right_floor), ())
 
 
+@pytest.mark.determinism
+def test_merge_counts_shared_pre_split_fruits_once_in_confirmation_order() -> None:
+    state = _root_state()
+    for _ in range(SHARD_SPLIT_WINDOW_ANCHORS):
+        state = next_shard_policy_state(state, (_full(ROOT_SHARD_ID),))
+    assert state.tree.leaf_shard_ids == (LEFT, RIGHT)
+    for _ in range(SHARD_MERGE_WINDOW_ANCHORS - 1):
+        state = next_shard_policy_state(state, ())
+
+    # Equal fees and payloads in different fruits are separate observations.
+    covered = (CoveredFruitStats(RIGHT, 100, 81_920), CoveredFruitStats(LEFT, 100, 81_920))
+    merged = next_shard_policy_state(state, covered)
+
+    assert merged.tree == ShardTree()
+    window = merged.fee_windows[ROOT_SHARD_ID]
+    assert [sample.sequence for sample in window] == list(range(SHARD_SPLIT_WINDOW_ANCHORS + 2))
+    total_bytes = SHARD_SPLIT_WINDOW_ANCHORS * MAX_FRUIT_PAYLOAD_BYTES + 200
+    assert merged.fee_floors[ROOT_SHARD_ID] == (2 * 81_920 * 1000 // total_bytes) // 8
+
+
 def test_split_budget_keeps_tree_within_size_limit(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(shard_policy_module, "MAX_SHARD_LEAVES", 2)
     state = ShardPolicyState.genesis(ShardTree((LEFT, RIGHT)), {LEFT: 0, RIGHT: 0})
