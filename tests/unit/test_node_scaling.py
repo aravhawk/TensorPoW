@@ -176,6 +176,32 @@ def test_block_enumeration_uses_kind_index_and_migrates_old_stores(
         reopened.close()
 
 
+@pytest.mark.determinism
+def test_finality_tracks_new_tips_without_dag_snapshots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    node = _node(tmp_path / "node")
+    try:
+        anchor, parent, timestamp = _build_linear_chain(node, 1)
+        assert node.get_finality(parent)["blue_depth"] == 0
+
+        def unexpected_snapshot(self: BlockDAG, k: int) -> None:
+            pytest.fail(f"finality copied the entire DAG at k={k}")
+
+        monkeypatch.setattr(BlockDAG, "ghostdag_metadata", unexpected_snapshot)
+        assert node.get_finality(parent)["blue_depth"] == 0
+        child = _fruit(
+            (_coinbase_tx(23).to_bytes(),),
+            latest_anchor=anchor,
+            parent_selected=parent,
+            timestamp_ms=timestamp,
+        )
+        assert node.process_fruit(child).accepted
+        assert node.get_finality(parent)["blue_depth"] == 1
+    finally:
+        node.close()
+
+
 def test_ghostdag_metadata_is_incremental_and_matches_full_rebuild() -> None:
     hashes = [bytes([index + 1]) * 32 for index in range(30)]
     incremental = BlockDAG()

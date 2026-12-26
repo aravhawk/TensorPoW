@@ -14,6 +14,7 @@ from decimal import (
     Overflow,
     localcontext,
 )
+from itertools import chain, islice
 from typing import Final
 
 from tensorpow.crypto.hash import HASH_LEN_BYTES
@@ -75,6 +76,7 @@ class BlockDAG:
         self._blocks: dict[FruitHash, FruitBlock] = {}
         self._ancestor_cache: dict[FruitHash, frozenset[FruitHash]] = {}
         self._metadata_cache: dict[int, dict[FruitHash, GhostdagData]] = {}
+        self._tip_cache: dict[int, tuple[int, FruitHash]] = {}
         for block in blocks or ():
             self.add_block(block)
 
@@ -158,6 +160,30 @@ class BlockDAG:
         """Return a snapshot of GHOSTDAG metadata for every known fruit at K."""
 
         return dict(self._ensure_metadata(k))
+
+    def best_tip(self, k: int) -> FruitHash | None:
+        """Prefer the highest blue score, then newest timestamp, then lowest hash."""
+
+        metadata = self._ensure_metadata(k)
+        if not metadata:
+            return None
+
+        candidates: Iterable[FruitHash] = metadata
+        cached = self._tip_cache.get(k)
+        if cached is not None:
+            ranked, tip = cached
+            if ranked == len(metadata):
+                return tip
+            # Metadata is append-only, even when another query populated it first.
+            added = islice(reversed(metadata), len(metadata) - ranked)
+            candidates = chain((tip,), added)
+
+        tip = min(
+            candidates,
+            key=lambda item: (-metadata[item].blue_score, -self._blocks[item].timestamp_ms, item),
+        )
+        self._tip_cache[k] = len(metadata), tip
+        return tip
 
     def _ensure_metadata(
         self, k: int, *, required: FruitHash | None = None
