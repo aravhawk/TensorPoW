@@ -60,6 +60,22 @@ def test_blue_depth_and_finality_over_linear_chain() -> None:
     assert finality_tier(dag, _h(18), tip, 15, anchor_depth_value=1) is FinalityTier.ANCHOR_SECURED
 
 
+@pytest.mark.determinism
+def test_blue_depth_uses_point_lookups_across_merges(monkeypatch: pytest.MonkeyPatch) -> None:
+    dag, root, left = _linear_dag(2)
+    dag.add_fruit(_h(3), (root,), timestamp_ms=2)
+    cached_left = dag.ghostdag_metadata(0).pop(left)
+    dag.add_fruit(_h(4), (left, _h(3)), timestamp_ms=3)
+
+    def unexpected_snapshot(k: int) -> None:
+        pytest.fail(f"depth query copied the entire DAG at k={k}")
+
+    monkeypatch.setattr(dag, "ghostdag_metadata", unexpected_snapshot)
+    assert dag.ghostdag_data(left, 0) is cached_left
+    assert blue_depth(dag, _h(3), _h(4), 0) == 0
+    assert blue_depth(dag, _h(3), _h(4), 1) == 2
+
+
 def test_anchor_depth_is_inclusive_and_validates_heights() -> None:
     assert anchor_depth(None, 10) == 0
     assert anchor_depth(7, 7) == 1
