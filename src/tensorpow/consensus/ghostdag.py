@@ -152,15 +152,22 @@ class BlockDAG:
         """Return cached GHOSTDAG metadata for a fruit and K."""
 
         self.get_block(fruit_hash)
-        return self.ghostdag_metadata(k)[fruit_hash]
+        return self._ensure_metadata(k, required=fruit_hash)[fruit_hash]
 
     def ghostdag_metadata(self, k: int) -> dict[FruitHash, GhostdagData]:
-        """Return GHOSTDAG metadata for every known fruit at K."""
+        """Return a snapshot of GHOSTDAG metadata for every known fruit at K."""
+
+        return dict(self._ensure_metadata(k))
+
+    def _ensure_metadata(
+        self, k: int, *, required: FruitHash | None = None
+    ) -> dict[FruitHash, GhostdagData]:
+        """Populate the internal cache for one fruit or the full DAG."""
 
         _require_k(k)
         metadata = self._metadata_cache.setdefault(k, {})
-        if len(metadata) == len(self._blocks):
-            return dict(metadata)
+        if len(metadata) == len(self._blocks) or (required is not None and required in metadata):
+            return metadata
 
         for fruit_hash in self._topological_hashes(skip=metadata):
             block = self._blocks[fruit_hash]
@@ -211,7 +218,7 @@ class BlockDAG:
                 ),
             )
 
-        return dict(metadata)
+        return metadata
 
     def _select_parent(
         self,
