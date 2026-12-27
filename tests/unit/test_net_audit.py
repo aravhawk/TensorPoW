@@ -11,7 +11,12 @@ import tensorpow.net.graphene as graphene
 from tensorpow.chain.blocks import Fruit, tx_merkle_root, wtx_id
 from tensorpow.chain.headers import FruitHeader
 from tensorpow.crypto.hash import hash_bytes
-from tensorpow.crypto.signatures import SIG_TYPE_ED25519, SIG_TYPE_ED25519_BIT, sign
+from tensorpow.crypto.signatures import (
+    SIG_TYPE_ML_DSA_65,
+    SIG_TYPE_ML_DSA_65_BIT,
+    public_key_from_seed,
+    sign,
+)
 from tensorpow.mempool import ROOT_SHARD_ID, Mempool
 from tensorpow.net.admission import (
     REASON_PEER_BANNED,
@@ -49,8 +54,8 @@ from tensorpow.state.utxo import TEMPLATE_PKH, UTXO, Outpoint, UTXOSet
 from tensorpow.tx.script import pubkey_hash
 from tensorpow.tx.transaction import Input, Output, Transaction
 
-PUB1 = bytes.fromhex("343010a1aba8774dd1e6f4f0c3349bae6824908a1e64cd638dc2ed1bc625af1d")
 PRIV1 = bytes.fromhex("cd4f7f79a2b8168f5cbeccb55d415492fd3504e52ed4fe7b02ea404fede9a40b")
+PUB1 = public_key_from_seed(PRIV1)
 PKH1 = pubkey_hash(PUB1)
 SEED = bytes.fromhex("5a" * 32)
 TOTAL_SHARDS = TURBINE_DATA_SHARDS + TURBINE_PARITY_SHARDS
@@ -521,7 +526,7 @@ def test_admission_new_peer_is_limited_and_bannable_when_table_is_full_of_bans()
 def _fruit(transactions: tuple[bytes, ...]) -> Fruit:
     header = FruitHeader(
         version=FORMAT_EPOCH,
-        sig_type_supported=SIG_TYPE_ED25519_BIT,
+        sig_type_supported=SIG_TYPE_ML_DSA_65_BIT,
         parent_selected=bytes.fromhex("11" * 32),
         parent_bitmap=b"",
         latest_anchor=bytes.fromhex("22" * 32),
@@ -537,7 +542,7 @@ def _relay_tx(seed: int) -> Transaction:
     utxo = _utxo(seed)
     unsigned = Transaction(
         version=FORMAT_EPOCH,
-        sig_type=SIG_TYPE_ED25519,
+        sig_type=SIG_TYPE_ML_DSA_65,
         locktime_ms=0,
         lockheight=0,
         inputs=(Input(utxo.outpoint),),

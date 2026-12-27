@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from tensorpow.crypto.signatures import SIG_TYPE_ED25519
+from tensorpow.crypto.signatures import SIG_TYPE_ML_DSA_65
 from tensorpow.state.utxo import MAX_SUPPLY_MATOMS, TEMPLATE_PKH, UTXO, Outpoint
 from tensorpow.tx.script import verify_utxo_spend
 from tensorpow.tx.transaction import FORMAT_EPOCH, Input, Output, Transaction
@@ -81,7 +81,7 @@ def test_wallet_builds_signed_pkh_transaction_and_change() -> None:
     assert tx.outputs[1].amount_matoms == 57
     assert tx.outputs[0].payload == recipient.pubkey_hash()
     assert tx.outputs[1].payload == wallet.pubkey_hash()
-    assert len(tx.inputs[0].witness) == 96
+    assert len(tx.inputs[0].witness) == 5261
     assert verify_utxo_spend(
         utxos[0],
         tx.inputs[0].witness,
@@ -97,7 +97,7 @@ def test_wallet_signing_reuses_each_input_sighash(monkeypatch: pytest.MonkeyPatc
     spent = (_owned_utxo(wallet, 40, 0), _owned_utxo(wallet, 40, 1))
     unsigned = Transaction(
         version=FORMAT_EPOCH,
-        sig_type=SIG_TYPE_ED25519,
+        sig_type=SIG_TYPE_ML_DSA_65,
         locktime_ms=0,
         lockheight=0,
         inputs=(Input(spent[0].outpoint), Input(spent[1].outpoint)),
@@ -328,3 +328,17 @@ def test_corrupt_utxo_json_raises_wallet_error(tmp_path: Path, contents: bytes) 
 
     with pytest.raises(WalletError):
         load_utxos_json(path)
+
+
+def test_public_metadata_rejects_classical_keystore_and_noncanonical_keys(tmp_path: Path) -> None:
+    wallet = Wallet.from_seed(bytes(range(32)))
+    path = tmp_path / "metadata.json"
+    for fmt, key in (
+        ("tensorpow-wallet-keystore", wallet.public_key.hex()),
+        ("tensorpow-wallet-keystore-ml-dsa-65", bytes(32).hex()),
+        ("tensorpow-wallet-keystore-ml-dsa-65", wallet.public_key.hex().upper()),
+        ("tensorpow-wallet-keystore-ml-dsa-65", " " + wallet.public_key.hex()),
+    ):
+        path.write_text(json.dumps({"format": fmt, "public_key": key, "address": wallet.address}))
+        with pytest.raises(WalletError):
+            read_keystore_metadata(path)

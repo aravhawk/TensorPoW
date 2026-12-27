@@ -9,6 +9,7 @@ import socket
 from threading import Thread
 
 from tensorpow.crypto.address import pubkey_to_address
+from tensorpow.crypto.signatures import public_key_from_seed
 from tensorpow.rpc.server import (
     PARSE_ERROR,
     InMemoryRpcBackend,
@@ -28,7 +29,7 @@ def test_http_json_rpc_covers_all_methods_and_malformed_requests() -> None:
 
     try:
         missing_hash = "00" * 32
-        address = pubkey_to_address(bytes(range(32)))
+        address = pubkey_to_address(public_key_from_seed(bytes(range(32))))
 
         assert _rpc(port, "getblock", {"block_hash": missing_hash})["found"] is False
         assert _rpc(port, "gettx", {"txid": missing_hash})["found"] is False

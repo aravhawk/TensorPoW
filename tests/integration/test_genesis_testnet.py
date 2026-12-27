@@ -46,7 +46,7 @@ from scripts.testnet_ops import (
 from tensorpow.chain.blocks import Fruit, tx_merkle_root
 from tensorpow.chain.headers import FruitHeader
 from tensorpow.crypto.hash import hash_bytes
-from tensorpow.crypto.signatures import SIG_TYPE_ED25519_BIT, sign
+from tensorpow.crypto.signatures import SIG_TYPE_ML_DSA_65_BIT, sign
 from tensorpow.genesis import (
     GENESIS_CHAIN_ID_MAINNET,
     GENESIS_CHAIN_ID_TESTNET,
@@ -128,15 +128,15 @@ def test_genesis_inputs_require_canonical_empty_state_roots() -> None:
 
 
 def test_launch_policy_exports_spec_names_and_founder_key_length() -> None:
-    public_key = bytes.fromhex("44" * 32)
+    public_key = bytes.fromhex("44" * 1952)
 
     assert GENESIS_BTC_CONFIRMATIONS == GENESIS_BTC_MIN_CONFIRMATIONS
     assert GENESIS_BTC_SELECTION_RULE == GENESIS_BITCOIN_SELECTION_RULE
     assert GENESIS_ETH_SELECTION_RULE == GENESIS_ETHEREUM_SELECTION_RULE
     assert founder_pubkey_hash(public_key).hex() == (
-        "b1323aa4cbe6cee3ba3722ac18e26cc9f615d771ba412031fd8564e63efed7c1"
+        "5e8fd595d1d17434722389a70d63d6aeb092c8bf1469006c1fae5698234be014"
     )
-    with pytest.raises(GenesisError, match="32 bytes"):
+    with pytest.raises(GenesisError, match="1952 bytes"):
         founder_pubkey_hash(public_key[:-1])
 
 
@@ -153,7 +153,7 @@ def test_genesis_ceremony_cli_records_public_founder_material(tmp_path: Path) ->
                 "--ethereum-block-hash",
                 "33" * 32,
                 "--founder-public-key-hex",
-                "44" * 32,
+                "44" * 1952,
                 "--out",
                 str(out),
             ]
@@ -174,7 +174,7 @@ def test_genesis_ceremony_cli_records_public_founder_material(tmp_path: Path) ->
     assert document["selection_evidence"]["ethereum"]["finalized_head_number"] == 19_000_000
     assert document["selection_evidence"]["ethereum"]["source_content_blake3"] == "13" * 32
     assert document["selection_evidence"]["bitcoin"]["source_url"].startswith("https://")
-    assert document["founder"]["public_key"] == "44" * 32
+    assert document["founder"]["public_key"] == "44" * 1952
     assert artifact_from_json(document).block_hash.hex() == document["anchor_hash"]
 
 
@@ -238,7 +238,7 @@ def test_genesis_and_testnet_tools_reject_noncanonical_hex(tmp_path: Path) -> No
                 "--ethereum-block-hash",
                 "33" * 32,
                 "--founder-public-key-hex",
-                "44" * 32,
+                "44" * 1952,
                 "--out",
                 str(out),
             ]
@@ -274,7 +274,7 @@ def test_genesis_ceremony_cli_requires_source_selection_evidence(tmp_path: Path)
         "--ethereum-block-hash",
         "33" * 32,
         "--founder-public-key-hex",
-        "44" * 32,
+        "44" * 1952,
         "--out",
         str(tmp_path / "genesis.json"),
     ]
@@ -856,7 +856,7 @@ def test_launch_gate_sign_evidence_cli_signs_monitor_payload(
 def test_genesis_publication_launch_gate_requires_publication_and_first_fruit(
     tmp_path: Path,
 ) -> None:
-    founder_public_key = bytes.fromhex("44" * 32)
+    founder_public_key = bytes.fromhex("44" * 1952)
     artifact = build_genesis_artifact(
         GenesisInputs.create(
             chain_id=GENESIS_CHAIN_ID_MAINNET,
@@ -1132,7 +1132,7 @@ def test_genesis_publication_launch_gate_requires_publication_and_first_fruit(
 
     wrong_founder = {
         **ceremony_document,
-        "founder": {**ceremony_document["founder"], "public_key": "55" * 32},
+        "founder": {**ceremony_document["founder"], "public_key": "55" * 1952},
     }
     with pytest.raises(LaunchGateError, match="founder public_key"):
         validate_genesis_publication_evidence(
@@ -1146,7 +1146,7 @@ def test_genesis_publication_launch_gate_requires_publication_and_first_fruit(
         **ceremony_document,
         "founder": {
             **ceremony_document["founder"],
-            "address": founder_address(bytes.fromhex("66" * 32)),
+            "address": founder_address(bytes.fromhex("66" * 1952)),
         },
     }
     with pytest.raises(LaunchGateError, match="founder address"):
@@ -1702,7 +1702,7 @@ def _first_fruit_for_anchor(
     tx_bytes = coinbase.to_bytes()
     header = FruitHeader(
         version=FORMAT_EPOCH,
-        sig_type_supported=SIG_TYPE_ED25519_BIT,
+        sig_type_supported=SIG_TYPE_ML_DSA_65_BIT,
         parent_selected=GENESIS_PARENT_HASH,
         parent_bitmap=b"",
         latest_anchor=latest_anchor,

@@ -13,7 +13,7 @@ import pytest
 
 from tensorpow.chain.blocks import Fruit, tx_merkle_root
 from tensorpow.chain.headers import FruitHeader
-from tensorpow.crypto.signatures import SIG_TYPE_ED25519_BIT
+from tensorpow.crypto.signatures import SIG_TYPE_ML_DSA_65_BIT
 from tensorpow.mempool.shard_tree import ROOT_SHARD_ID, ShardTree
 from tensorpow.pow.challenge import FORMAT_EPOCH
 from tensorpow.state.utxo import TEMPLATE_PKH, UTXO, Outpoint
@@ -234,7 +234,7 @@ def test_batched_write_benchmark_exceeds_10k_writes_per_second(tmp_path: Path) -
 def _fruit(transactions: tuple[bytes, ...]) -> Fruit:
     header = FruitHeader(
         version=FORMAT_EPOCH,
-        sig_type_supported=SIG_TYPE_ED25519_BIT,
+        sig_type_supported=SIG_TYPE_ML_DSA_65_BIT,
         parent_selected=bytes.fromhex("11" * 32),
         parent_bitmap=b"",
         latest_anchor=bytes.fromhex("22" * 32),

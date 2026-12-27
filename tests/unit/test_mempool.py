@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from tensorpow.crypto.signatures import sign
+from tensorpow.crypto.signatures import SIG_TYPE_ML_DSA_65, public_key_from_seed, sign
 from tensorpow.mempool import (
     FEE_FLOOR_WINDOW_FRUITS,
     MAX_FRUIT_PAYLOAD_BYTES,
@@ -18,8 +18,8 @@ from tensorpow.state.utxo import TEMPLATE_PKH, UTXO, Outpoint, UTXOSet
 from tensorpow.tx.script import pubkey_hash
 from tensorpow.tx.transaction import FORMAT_EPOCH, Input, Output, Transaction
 
-PUB1 = bytes.fromhex("343010a1aba8774dd1e6f4f0c3349bae6824908a1e64cd638dc2ed1bc625af1d")
 PRIV1 = bytes.fromhex("cd4f7f79a2b8168f5cbeccb55d415492fd3504e52ed4fe7b02ea404fede9a40b")
+PUB1 = public_key_from_seed(PRIV1)
 PKH1 = pubkey_hash(PUB1)
 
 
@@ -239,7 +239,7 @@ def _signed_tx(
     unsigned_input = Input(utxo.outpoint)
     unsigned_tx = Transaction(
         version=FORMAT_EPOCH,
-        sig_type=0,
+        sig_type=SIG_TYPE_ML_DSA_65,
         locktime_ms=locktime_ms,
         lockheight=lockheight,
         inputs=(unsigned_input,),

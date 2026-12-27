@@ -10,7 +10,7 @@ example paths under `data/` to match your local files.
 ## Required Inputs
 
 - `GENESIS_CHAIN_ID_MAINNET`: `tensorpow-mainnet`
-- `GENESIS_ERA_MARKER`: `tensorpow-2026`
+- `GENESIS_ERA_MARKER`: `tensorpow-2026-ml-dsa-65`
 - Whitepaper PDF hash: `docs/whitepaper/tensorpow.pdf.blake3`
 - Whitepaper normalized-source hash: `docs/whitepaper/tensorpow.blake3`
 - Bitcoin block hash: latest Bitcoin block before ceremony start UTC with at
@@ -28,7 +28,7 @@ example paths under `data/` to match your local files.
 
 ## Founder Key
 
-Create or reopen the founder keystore through the ceremony script. The password
+Create or reopen the ML-DSA-65 founder keystore through the ceremony script. The password
 is supplied by environment variable so it is not written into shell history:
 
 ```bash
@@ -56,7 +56,7 @@ python scripts/genesis_ceremony.py \
   --out docs/genesis/mainnet-genesis.json
 ```
 
-The script records the founder public key, founder Tensorcoin address,
+The script records the raw 1,952-byte founder public key in lowercase hex, founder Tensorcoin address,
 commitment inputs, serialized genesis anchor, full anchor hash, consensus header
 identifier used by descendant fruits/anchors, source-chain selection evidence,
 and publication metadata. `BITCOIN_CONFIRMATIONS` must equal `6`,
@@ -129,7 +129,7 @@ selection rules, public HTTPS evidence URLs, public source-content hashes, and
 independent signed source observations. The attestations must bind each target
 to the exact ceremony JSON BLAKE3 hash, genesis anchor hash, publication
 timestamp, first-fruit timestamp, and first-fruit hash under at least two
-independent Ed25519 monitor public keys per target. The first fruit must
+independent ML-DSA-65 monitor public keys per target. The first fruit must
 reference the chain-separated genesis anchor identifier, carry the same
 consensus timestamp as `first_fruit_at_ms`, and be mined no later than one
 minute after publication. The verifier also rejects non-mainnet ceremony

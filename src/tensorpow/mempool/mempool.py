@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Final, Protocol
 
 from tensorpow.crypto.hash import HASH_LEN_BYTES
+from tensorpow.limits import BASE_PAYLOAD_BYTES
 from tensorpow.mempool.shard_tree import (
     MAX_FRUIT_PAYLOAD_BYTES,
     ShardId,
@@ -296,9 +297,19 @@ class Mempool:
 
         selected: list[Transaction] = []
         used_bytes = 0
+        base_bytes = 2  # tx_count
         for entry in entries:
             if used_bytes + entry.tx_size_bytes > payload_budget:
                 continue
+            # payload_budget is the caller's raw transaction budget. Also cap
+            # actual framed bytes, even when the caller uses the default budget.
+            framed_size = used_bytes + entry.tx_size_bytes + 2 * (len(selected) + 2)
+            if framed_size > MAX_FRUIT_PAYLOAD_BYTES:
+                continue
+            framed_base = 2 + entry.tx_size_bytes - entry.tx.crypto_expansion()
+            if base_bytes + framed_base > BASE_PAYLOAD_BYTES:
+                continue
+            base_bytes += framed_base
             selected.append(entry.tx)
             used_bytes += entry.tx_size_bytes
         return selected

@@ -16,22 +16,21 @@ from tensorpow.chain.blocks import (
     parent_candidate_root,
 )
 from tensorpow.chain.headers import AnchorHeader
-from tensorpow.crypto.address import pubkey_to_address
+from tensorpow.crypto.address import pubkey_hash, pubkey_to_address
 from tensorpow.crypto.hash import (
-    DOMAIN_ADDRESS,
     DOMAIN_GENESIS,
     HASH_LEN_BYTES,
     domain_hash,
     hash_bytes,
 )
-from tensorpow.crypto.signatures import ED25519_PUBLIC_KEY_BYTES
+from tensorpow.crypto.signatures import ML_DSA_65_PUBLIC_KEY_BYTES
 from tensorpow.mempool import ROOT_SHARD_ID, ShardTree
 from tensorpow.pow.challenge import FORMAT_EPOCH, GENESIS_PARENT_HASH
 from tensorpow.state import UTXOSet
 
 GENESIS_CHAIN_ID_MAINNET: Final[str] = "tensorpow-mainnet"
 GENESIS_CHAIN_ID_TESTNET: Final[str] = "tensorpow-testnet"
-GENESIS_ERA_MARKER: Final[str] = "tensorpow-2026"
+GENESIS_ERA_MARKER: Final[str] = "tensorpow-2026-ml-dsa-65"
 GENESIS_ROOT_FEE_FLOOR_MATOMS_PER_KB: Final[int] = 0
 GENESIS_TIMESTAMP_MS: Final[int] = 0
 GENESIS_NONCE: Final[int] = 0
@@ -188,9 +187,9 @@ class GenesisArtifact:
 def founder_pubkey_hash(public_key: bytes) -> bytes:
     """Return the Tensorcoin owner pubkey hash for a founder public key."""
 
-    if not isinstance(public_key, bytes) or len(public_key) != ED25519_PUBLIC_KEY_BYTES:
-        raise GenesisError(f"public_key must be {ED25519_PUBLIC_KEY_BYTES} bytes")
-    return domain_hash(DOMAIN_ADDRESS, public_key)
+    if not isinstance(public_key, bytes) or len(public_key) != ML_DSA_65_PUBLIC_KEY_BYTES:
+        raise GenesisError(f"public_key must be {ML_DSA_65_PUBLIC_KEY_BYTES} bytes")
+    return pubkey_hash(public_key)
 
 
 def founder_address(public_key: bytes) -> str:

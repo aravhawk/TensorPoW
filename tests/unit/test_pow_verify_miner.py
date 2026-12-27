@@ -7,7 +7,7 @@ from threading import Event
 import pytest
 
 from tensorpow.crypto.hash import HASH_LEN_BYTES
-from tensorpow.crypto.signatures import SIG_TYPE_ED25519_BIT
+from tensorpow.crypto.signatures import SIG_TYPE_ML_DSA_65_BIT
 from tensorpow.pow.challenge import FORMAT_EPOCH, GENESIS_PARENT_HASH, U64_MAX, FruitPowHeader
 from tensorpow.pow.kernel import target_allows_digest
 from tensorpow.pow.miner import mine
@@ -17,7 +17,7 @@ from tensorpow.pow.verify import pow_digest_for_header, verify_pow
 def _template(nonce: int = 0) -> FruitPowHeader:
     return FruitPowHeader(
         version=FORMAT_EPOCH,
-        sig_type_supported=SIG_TYPE_ED25519_BIT,
+        sig_type_supported=SIG_TYPE_ML_DSA_65_BIT,
         effective_parent_hashes=(bytes([1]) * 32,),
         latest_anchor=GENESIS_PARENT_HASH,
         tx_merkle_root=bytes([2]) * 32,

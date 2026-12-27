@@ -14,7 +14,12 @@ from tensorpow.chain.blocks import (
 )
 from tensorpow.chain.headers import AnchorHeader, FruitHeader
 from tensorpow.crypto.hash import DOMAIN_SHARD_TREE, HASH_LEN_BYTES, domain_hash
-from tensorpow.crypto.signatures import SIG_TYPE_ED25519_BIT, sign
+from tensorpow.crypto.signatures import (
+    SIG_TYPE_ML_DSA_65,
+    SIG_TYPE_ML_DSA_65_BIT,
+    public_key_from_seed,
+    sign,
+)
 from tensorpow.genesis import GENESIS_CHAIN_ID_TESTNET, GenesisInputs, build_genesis_artifact
 from tensorpow.mempool import ROOT_SHARD_ID, ShardTree
 from tensorpow.pow.challenge import FORMAT_EPOCH, PowHeader
@@ -23,8 +28,8 @@ from tensorpow.state.utxo import TEMPLATE_PKH, UTXO, Outpoint
 from tensorpow.tx.script import pubkey_hash
 from tensorpow.tx.transaction import Input, Output, Transaction
 
-PUBLIC_KEY = bytes.fromhex("343010a1aba8774dd1e6f4f0c3349bae6824908a1e64cd638dc2ed1bc625af1d")
 PRIVATE_KEY = bytes.fromhex("cd4f7f79a2b8168f5cbeccb55d415492fd3504e52ed4fe7b02ea404fede9a40b")
+PUBLIC_KEY = public_key_from_seed(PRIVATE_KEY)
 OWNER_PUBKEY_HASH = pubkey_hash(PUBLIC_KEY)
 ADVERSARY_REORG_COMPUTE_PCT_LIMIT = 40
 HONEST_FRUIT_WORK = 3
@@ -86,7 +91,7 @@ def signed_tx(
     )
     unsigned = Transaction(
         version=FORMAT_EPOCH,
-        sig_type=0,
+        sig_type=SIG_TYPE_ML_DSA_65,
         locktime_ms=locktime_ms,
         lockheight=lockheight,
         inputs=(Input(spent.outpoint),),
@@ -116,7 +121,7 @@ def fruit(
 
     header = FruitHeader(
         version=FORMAT_EPOCH,
-        sig_type_supported=SIG_TYPE_ED25519_BIT,
+        sig_type_supported=SIG_TYPE_ML_DSA_65_BIT,
         parent_selected=parent_selected,
         parent_bitmap=b"",
         latest_anchor=latest_anchor,

@@ -1203,19 +1203,29 @@ def openrpc_document() -> JsonObject:
             ),
             _openrpc_method(
                 "sendrawtx",
-                "Validate and relay a canonical transaction.",
-                (("rawtx", _hex_schema(), True),),
+                "Validate and relay a canonical ML-DSA-65 transaction (sig_type 1).",
+                (
+                    (
+                        "rawtx",
+                        {
+                            "type": "string",
+                            "pattern": "^([0-9a-f]{2})*$",
+                            "maxLength": MAX_TX_BYTES * 2,
+                        },
+                        True,
+                    ),
+                ),
                 _object_schema(),
             ),
             _openrpc_method(
                 "getbalance",
-                "Return spendable balance for an address.",
+                "Return spendable balance for a Tensorcoin ML-DSA-65 address.",
                 (("address", {"type": "string"}, True),),
                 _object_schema(),
             ),
             _openrpc_method(
                 "getutxos",
-                "Return spendable UTXOs for an address.",
+                "Return spendable UTXOs for a Tensorcoin ML-DSA-65 address.",
                 (
                     ("address", {"type": "string"}, True),
                     ("offset", {"type": "integer", "minimum": 0}, False),

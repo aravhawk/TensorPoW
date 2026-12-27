@@ -9,13 +9,14 @@ from typing import Any, Final
 
 from tensorpow.chain.blocks import MAX_ANCHOR_BODY_BYTES
 from tensorpow.crypto.hash import hash_bytes
-from tensorpow.crypto.signatures import ED25519_PRIVATE_KEY_BYTES
+from tensorpow.limits import MAX_FRUIT_PAYLOAD_BYTES, MAX_TX_BYTES
 from tensorpow.mempool.shard_tree import ShardId, require_shard_id
 from tensorpow.net.admission import AdmissionConfig, PeerAdmission
 
 WIRE_MAGIC: Final[bytes] = bytes.fromhex("54504f57")
 WIRE_MAGIC_BYTES: Final[int] = 4
 WIRE_CHECKSUM_BYTES: Final[int] = 4
+LIBP2P_SEED_BYTES: Final[int] = 32
 WIRE_MAX_PAYLOAD_BYTES: Final[int] = 4_194_304
 
 MSG_TYPE_FRUIT: Final[int] = 0x0001
@@ -38,8 +39,8 @@ KNOWN_MESSAGE_TYPES: Final[frozenset[int]] = frozenset(
 )
 
 # Per-type payload ceilings, close to the largest canonical object of each type.
-MAX_FRUIT_WIRE_PAYLOAD_BYTES: Final[int] = 16_384
-MAX_TX_WIRE_PAYLOAD_BYTES: Final[int] = 8_192
+MAX_FRUIT_WIRE_PAYLOAD_BYTES: Final[int] = MAX_FRUIT_PAYLOAD_BYTES + 8192
+MAX_TX_WIRE_PAYLOAD_BYTES: Final[int] = MAX_TX_BYTES
 # The anchor relay ceiling IS the consensus anchor body bound, so an anchor that is
 # consensus-valid is always relayable (and vice versa for size).
 MAX_ANCHOR_WIRE_PAYLOAD_BYTES: Final[int] = MAX_ANCHOR_BODY_BYTES
@@ -104,8 +105,8 @@ class NodeIdentity:
     def __post_init__(self) -> None:
         if not isinstance(self.private_key_bytes, bytes):
             raise TypeError("private_key_bytes must be bytes")
-        if len(self.private_key_bytes) != ED25519_PRIVATE_KEY_BYTES:
-            raise ValueError(f"private_key_bytes must be {ED25519_PRIVATE_KEY_BYTES} bytes")
+        if len(self.private_key_bytes) != LIBP2P_SEED_BYTES:
+            raise ValueError(f"private_key_bytes must be {LIBP2P_SEED_BYTES} bytes")
 
     @classmethod
     def generate(cls) -> NodeIdentity:

@@ -1,44 +1,26 @@
-"""Ed25519 signatures and signature-type dispatch for TensorPoW."""
+"""ML-DSA-65 signatures and signature-type dispatch for TensorPoW."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Final
 
 from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives.asymmetric.ed25519 import (
-    Ed25519PrivateKey,
-    Ed25519PublicKey,
+from cryptography.hazmat.primitives.asymmetric.mldsa import (
+    MLDSA65PrivateKey,
+    MLDSA65PublicKey,
 )
 
-SIG_TYPE_ED25519: Final[int] = 0
-SIG_TYPE_ML_DSA_RESERVED: Final[int] = 1
-SIG_TYPE_ED25519_BIT: Final[int] = 1 << SIG_TYPE_ED25519
-
-ED25519_PUBLIC_KEY_BYTES: Final[int] = 32
-ED25519_PRIVATE_KEY_BYTES: Final[int] = 32
-ED25519_SIGNATURE_BYTES: Final[int] = 64
+SIG_TYPE_LEGACY: Final[int] = 0  # Retired before genesis. Never dispatched.
+SIG_TYPE_ML_DSA_65: Final[int] = 1
+SIG_TYPE_ML_DSA_65_BIT: Final[int] = 1 << SIG_TYPE_ML_DSA_65
+ML_DSA_65_PUBLIC_KEY_BYTES: Final[int] = 1952
+ML_DSA_65_PRIVATE_KEY_BYTES: Final[int] = 32  # FIPS 204 key-generation seed
+ML_DSA_65_SIGNATURE_BYTES: Final[int] = 3309
+SIGNATURE_CONTEXT: Final[bytes] = b"TensorPoW/ML-DSA-65/v1"
 
 _Verifier = Callable[[bytes, bytes, bytes], bool]
-
-# Explicit Ed25519 acceptance rules (PROTOCOL_SPEC section 2), checked before the
-# library call so validity never depends on a particular backend's edge-case choices.
-ED25519_FIELD_PRIME: Final[int] = 2**255 - 19
-ED25519_GROUP_ORDER: Final[int] = 2**252 + 27742317777372353535851937790883648493
-# Encodings of the small-order points with the sign bit cleared (libsodium's list):
-# identity (order 1), (0, -1) (order 2), the two order-4 x-signs share y = 0, and the
-# order-8 points. Non-canonical y >= p encodings are rejected separately.
-_SMALL_ORDER_ENCODINGS_MASKED: Final[frozenset[bytes]] = frozenset(
-    bytes.fromhex(value)
-    for value in (
-        "0000000000000000000000000000000000000000000000000000000000000000",
-        "0100000000000000000000000000000000000000000000000000000000000000",
-        "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
-        "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
-        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
-    )
-)
 
 
 def _require_bytes(name: str, value: bytes) -> None:
@@ -54,41 +36,48 @@ def _require_exact_bytes(name: str, value: bytes, expected_len: int) -> None:
 
 @dataclass(frozen=True, slots=True)
 class Keypair:
-    """Raw Ed25519 keypair bytes."""
+    """Raw ML-DSA-65 keypair bytes."""
 
     public_key: bytes
-    private_key: bytes
+    private_key: bytes = field(repr=False)
 
     def __post_init__(self) -> None:
-        _require_exact_bytes("public_key", self.public_key, ED25519_PUBLIC_KEY_BYTES)
-        _require_exact_bytes("private_key", self.private_key, ED25519_PRIVATE_KEY_BYTES)
+        _require_exact_bytes("public_key", self.public_key, ML_DSA_65_PUBLIC_KEY_BYTES)
+        _require_exact_bytes("private_key", self.private_key, ML_DSA_65_PRIVATE_KEY_BYTES)
+
+        if self.public_key != public_key_from_seed(self.private_key):
+            raise ValueError("public key does not match private seed")
 
     @classmethod
     def generate(cls) -> Keypair:
-        private_key = Ed25519PrivateKey.generate()
+        private_key = MLDSA65PrivateKey.generate()
         return cls(
             public_key=private_key.public_key().public_bytes_raw(),
             private_key=private_key.private_bytes_raw(),
         )
 
 
+def public_key_from_seed(seed: bytes) -> bytes:
+    """Expand the recovery seed through the FIPS 204 provider."""
+    _require_exact_bytes("seed", seed, ML_DSA_65_PRIVATE_KEY_BYTES)
+    return MLDSA65PrivateKey.from_seed_bytes(seed).public_key().public_bytes_raw()
+
+
 def sign(message: bytes, private_key: bytes) -> bytes:
-    """Sign message with a raw 32-byte Ed25519 private-key seed."""
+    """Sign message with a raw 32-byte ML-DSA-65 private-key seed."""
 
     _require_bytes("message", message)
-    _require_exact_bytes("private_key", private_key, ED25519_PRIVATE_KEY_BYTES)
-    return Ed25519PrivateKey.from_private_bytes(private_key).sign(message)
+    _require_exact_bytes("private_key", private_key, ML_DSA_65_PRIVATE_KEY_BYTES)
+    return MLDSA65PrivateKey.from_seed_bytes(private_key).sign(message, SIGNATURE_CONTEXT)
 
 
 def verify(message: bytes, signature: bytes, public_key: bytes) -> bool:
-    """Return whether signature is a valid Ed25519 signature for message."""
+    """Return whether signature is a valid ML-DSA-65 signature for message."""
 
     _require_bytes("message", message)
     _require_bytes("signature", signature)
     _require_bytes("public_key", public_key)
-    if len(signature) != ED25519_SIGNATURE_BYTES:
-        return False
-    if not strict_encoding_ok(signature, public_key):
+    if len(signature) != ML_DSA_65_SIGNATURE_BYTES:
         return False
     loaded_public_key = _load_public_key(public_key)
     if loaded_public_key is None:
@@ -96,33 +85,11 @@ def verify(message: bytes, signature: bytes, public_key: bytes) -> bool:
     return _verify_with_loaded_public_key(message, signature, loaded_public_key)
 
 
-def strict_encoding_ok(signature: bytes, public_key: bytes) -> bool:
-    """Return whether ``signature`` and ``public_key`` pass the explicit encoding rules.
-
-    * ``S`` (the second half of the signature) is canonical: ``S < L``.
-    * ``A`` (the public key) and ``R`` (the first half of the signature) are canonical
-      point encodings (``y < p``) and are not small-order points.
-    """
-
-    if len(signature) != ED25519_SIGNATURE_BYTES or len(public_key) != ED25519_PUBLIC_KEY_BYTES:
-        return False
-    if int.from_bytes(signature[32:], "little") >= ED25519_GROUP_ORDER:
-        return False
-    return _point_encoding_ok(public_key) and _point_encoding_ok(signature[:32])
-
-
-def _point_encoding_ok(encoded: bytes) -> bool:
-    masked = encoded[:31] + bytes((encoded[31] & 0x7F,))
-    if int.from_bytes(masked, "little") >= ED25519_FIELD_PRIME:
-        return False
-    return masked not in _SMALL_ORDER_ENCODINGS_MASKED
-
-
-def _load_public_key(public_key: bytes) -> Ed25519PublicKey | None:
-    if len(public_key) != ED25519_PUBLIC_KEY_BYTES:
+def _load_public_key(public_key: bytes) -> MLDSA65PublicKey | None:
+    if len(public_key) != ML_DSA_65_PUBLIC_KEY_BYTES:
         return None
     try:
-        return Ed25519PublicKey.from_public_bytes(public_key)
+        return MLDSA65PublicKey.from_public_bytes(public_key)
     except ValueError:
         return None
 
@@ -130,10 +97,11 @@ def _load_public_key(public_key: bytes) -> Ed25519PublicKey | None:
 def _verify_with_loaded_public_key(
     message: bytes,
     signature: bytes,
-    loaded_public_key: Ed25519PublicKey,
+    loaded_public_key: MLDSA65PublicKey,
 ) -> bool:
     try:
-        loaded_public_key.verify(signature, message)
+        # The provider implements FIPS 204 Verify, including canonical hint decoding.
+        loaded_public_key.verify(signature, message, SIGNATURE_CONTEXT)
     except InvalidSignature:
         return False
     return True
@@ -145,7 +113,7 @@ def verify_batch(items: list[tuple[bytes, bytes, bytes]]) -> bool:
     if not isinstance(items, list):
         raise TypeError("items must be a list")
 
-    loaded_public_keys: dict[bytes, Ed25519PublicKey] = {}
+    loaded_public_keys: dict[bytes, MLDSA65PublicKey] = {}
     for item in items:
         if not isinstance(item, tuple):
             raise TypeError("batch item must be a tuple")
@@ -155,9 +123,7 @@ def verify_batch(items: list[tuple[bytes, bytes, bytes]]) -> bool:
         _require_bytes("message", message)
         _require_bytes("signature", signature)
         _require_bytes("public_key", public_key)
-        if len(signature) != ED25519_SIGNATURE_BYTES:
-            return False
-        if not strict_encoding_ok(signature, public_key):
+        if len(signature) != ML_DSA_65_SIGNATURE_BYTES:
             return False
 
         loaded_public_key = loaded_public_keys.get(public_key)
@@ -173,7 +139,7 @@ def verify_batch(items: list[tuple[bytes, bytes, bytes]]) -> bool:
 
 
 _SIG_DISPATCH: dict[int, _Verifier] = {
-    SIG_TYPE_ED25519: verify,
+    SIG_TYPE_ML_DSA_65: verify,
 }
 
 

@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from tensorpow.crypto.hash import DOMAIN_POW_CHALLENGE_ANCHOR, DOMAIN_POW_CHALLENGE_FRUIT
-from tensorpow.crypto.signatures import SIG_TYPE_ED25519_BIT
+from tensorpow.crypto.signatures import SIG_TYPE_ML_DSA_65_BIT
 from tensorpow.pow.challenge import (
     FORMAT_EPOCH,
     GENESIS_PARENT_HASH,
@@ -24,7 +24,7 @@ from tensorpow.pow.challenge import (
 def test_fruit_preimage_and_small_challenge_match_reference_vector() -> None:
     header = FruitPowHeader(
         version=FORMAT_EPOCH,
-        sig_type_supported=SIG_TYPE_ED25519_BIT,
+        sig_type_supported=SIG_TYPE_ML_DSA_65_BIT,
         effective_parent_hashes=(bytes(range(32)),),
         latest_anchor=GENESIS_PARENT_HASH,
         tx_merkle_root=bytes(reversed(range(32))),
@@ -34,7 +34,7 @@ def test_fruit_preimage_and_small_challenge_match_reference_vector() -> None:
     )
 
     assert fruit_pow_preimage(header).hex() == (
-        "00000001000100000102030405060708090a0b0c0d0e0f101112131415161718191a"
+        "00000002000100000102030405060708090a0b0c0d0e0f101112131415161718191a"
         "1b1c1d1e1f0000000000000000000000000000000000000000000000000000000000"
         "00000000001f1e1d1c1b1a191817161514131211100f0e0d0c0b0a09080706050403"
         "02010015cd5b0700000000070000000900000000000000"
@@ -44,16 +44,16 @@ def test_fruit_preimage_and_small_challenge_match_reference_vector() -> None:
     assert left.dtype == torch.int8
     assert right.dtype == torch.int8
     assert left.tolist() == [
-        [112, 97, -38, 80],
-        [-123, -33, -94, 5],
-        [-47, 56, 11, 66],
-        [67, 36, 92, 81],
+        [-33, -78, -121, 95],
+        [35, -17, 47, 19],
+        [53, -92, -9, 118],
+        [84, 12, 71, 31],
     ]
     assert right.tolist() == [
-        [114, -75, -66, 54],
-        [76, -104, 37, -85],
-        [-105, -94, -46, 73],
-        [-126, -9, -103, -104],
+        [-21, -10, 62, -1],
+        [80, 11, 113, -7],
+        [-30, -79, -101, -72],
+        [-94, 8, -102, 52],
     ]
 
 
@@ -107,7 +107,7 @@ def test_challenge_inputs_reject_malformed_headers() -> None:
     with pytest.raises(ValueError, match="duplicates"):
         FruitPowHeader(
             version=FORMAT_EPOCH,
-            sig_type_supported=SIG_TYPE_ED25519_BIT,
+            sig_type_supported=SIG_TYPE_ML_DSA_65_BIT,
             effective_parent_hashes=(bytes(32), bytes(32)),
             latest_anchor=GENESIS_PARENT_HASH,
             tx_merkle_root=GENESIS_PARENT_HASH,
@@ -115,7 +115,7 @@ def test_challenge_inputs_reject_malformed_headers() -> None:
             shard_id=0,
             nonce=0,
         )
-    with pytest.raises(ValueError, match="ED25519"):
+    with pytest.raises(ValueError, match="ML_DSA_65"):
         FruitPowHeader(
             version=FORMAT_EPOCH,
             sig_type_supported=0,
@@ -149,7 +149,7 @@ def test_challenge_inputs_reject_malformed_headers() -> None:
 def test_with_nonce_validates_uint64_bounds() -> None:
     header = FruitPowHeader(
         version=FORMAT_EPOCH,
-        sig_type_supported=SIG_TYPE_ED25519_BIT,
+        sig_type_supported=SIG_TYPE_ML_DSA_65_BIT,
         effective_parent_hashes=(bytes([1]) * 32,),
         latest_anchor=GENESIS_PARENT_HASH,
         tx_merkle_root=GENESIS_PARENT_HASH,

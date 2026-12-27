@@ -23,12 +23,13 @@ from tensorpow.crypto.hash import (
     domain_hash,
     hash_bytes,
 )
+from tensorpow.limits import BASE_PAYLOAD_BYTES
+from tensorpow.limits import MAX_FRUIT_PAYLOAD_BYTES as MAX_FRUIT_PAYLOAD_BYTES
 from tensorpow.mempool.shard_tree import ROOT_SHARD_ID, ShardTree
 from tensorpow.pow.challenge import U16_MAX, U32_MAX, U64_MAX
 from tensorpow.state.utxo import EMPTY_UTXO_ROOT
 from tensorpow.tx.transaction import Output, Transaction, TxDecodeError
 
-MAX_FRUIT_PAYLOAD_BYTES: Final[int] = 8192
 MIN_FRUIT_TX_COUNT: Final[int] = 1
 U16_BYTES: Final[int] = 2
 PARENT_CANDIDATE_MAX_COUNT: Final[int] = 10_000
@@ -71,8 +72,18 @@ class Fruit:
         _require_tx_tuple(self.transactions)
         if len(self.transactions) < MIN_FRUIT_TX_COUNT:
             raise ValueError("fruit must contain the coinbase transaction")
-        if fruit_payload_size_bytes(self.transactions) > MAX_FRUIT_PAYLOAD_BYTES:
+        size = fruit_payload_size_bytes(self.transactions)
+        if size > MAX_FRUIT_PAYLOAD_BYTES:
             raise ValueError("fruit payload exceeds MAX_FRUIT_PAYLOAD_BYTES")
+        if size > BASE_PAYLOAD_BYTES:
+            try:
+                expansion = sum(
+                    Transaction.from_bytes(raw).crypto_expansion() for raw in self.transactions
+                )
+            except TxDecodeError as exc:
+                raise ValueError("invalid transaction in extended fruit payload") from exc
+            if size - expansion > BASE_PAYLOAD_BYTES:
+                raise ValueError("fruit exceeds base payload budget")
         if self.tx_merkle_root() != self.header.tx_merkle_root:
             raise ValueError("fruit tx_merkle_root does not match transactions")
 

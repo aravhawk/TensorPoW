@@ -7,7 +7,7 @@ import pytest
 from tensorpow.chain.blocks import tx_id as blocks_tx_id
 from tensorpow.chain.blocks import tx_merkle_root
 from tensorpow.crypto.hash import DOMAIN_TX_SIGHASH, domain_hash
-from tensorpow.crypto.signatures import SIG_TYPE_ML_DSA_RESERVED
+from tensorpow.crypto.signatures import SIG_TYPE_LEGACY, SIG_TYPE_ML_DSA_65
 from tensorpow.state.utxo import TEMPLATE_HASHLOCK, TEMPLATE_MULTISIG, TEMPLATE_PKH, Outpoint
 from tensorpow.tx.transaction import (
     FORMAT_EPOCH,
@@ -21,13 +21,13 @@ from tensorpow.tx.transaction import (
 )
 
 TX_BYTES_HEX = (
-    "000000010000000000000002000000000000000100000102030405060708090a0b0c0d0e"
+    "000001010000000000000002000000000000000100000102030405060708090a0b0c0d0e"
     "0f101112131415161718191a1b1c1d1e1f07000000ffffffff0200010201007b000000"
     "0000000000000a000000000000000b0000000000000020000909090909090909090909"
     "090909090909090909090909090909090909090909"
 )
-TX_ID_HEX = "1f20b4fe8997ef8d2c965f622b76a75a0789a0842635c8a2c47022290dd6f495"
-SIGHASH_HEX = "46ba49203f41cb40a789f0661e5e748f4f273c92e08d340fdd53ee12feb3ffbd"
+TX_ID_HEX = "1f1a95146cd0729c5212d89cf30033d2d532e543fc273186447be1b4b18145e9"
+SIGHASH_HEX = "5023d9c4d8c129cb61376ec68a3ca3b737d81a39c67ff0fe6827644e0b6e473e"
 INPUT_BYTES_HEX = (
     "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f07000000ffffffff02000102"
 )
@@ -58,7 +58,7 @@ def _output(payload: bytes = bytes([9]) * 32) -> Output:
 def _tx() -> Transaction:
     return Transaction(
         version=FORMAT_EPOCH,
-        sig_type=0,
+        sig_type=SIG_TYPE_ML_DSA_65,
         locktime_ms=1,
         lockheight=2,
         inputs=(_input(),),
@@ -115,7 +115,7 @@ def test_sighash_uses_empty_witnesses_and_checks_index() -> None:
 def test_sighash_input_index_is_uint32_le() -> None:
     tx = Transaction(
         version=FORMAT_EPOCH,
-        sig_type=0,
+        sig_type=SIG_TYPE_ML_DSA_65,
         locktime_ms=1,
         lockheight=2,
         inputs=(
@@ -146,7 +146,7 @@ def test_sighash_commits_every_spent_amount() -> None:
 
     tx = Transaction(
         version=FORMAT_EPOCH,
-        sig_type=0,
+        sig_type=SIG_TYPE_ML_DSA_65,
         locktime_ms=0,
         lockheight=0,
         inputs=(_input(), Input(previous_outpoint=Outpoint(bytes([1]) * 32, 1))),
@@ -173,7 +173,7 @@ def test_transaction_rejects_malformed_truncated_and_noncanonical_bytes() -> Non
         Transaction.from_bytes(bytes(bad_version))
 
     bad_sig_type = bytearray(raw)
-    bad_sig_type[2] = SIG_TYPE_ML_DSA_RESERVED
+    bad_sig_type[2] = SIG_TYPE_LEGACY
     with pytest.raises(TxDecodeError, match="signature type"):
         Transaction.from_bytes(bytes(bad_sig_type))
 
@@ -187,7 +187,7 @@ def test_transaction_rejects_malformed_truncated_and_noncanonical_bytes() -> Non
 def test_transaction_rejects_zero_outputs_and_bad_component_shapes() -> None:
     zero_outputs = (
         FORMAT_EPOCH.to_bytes(2, "little")
-        + b"\x00"
+        + bytes((SIG_TYPE_ML_DSA_65,))
         + (0).to_bytes(8, "little")
         + (0).to_bytes(8, "little")
         + (0).to_bytes(2, "little")
@@ -208,7 +208,7 @@ def test_transaction_rejects_zero_outputs_and_bad_component_shapes() -> None:
     with pytest.raises(ValueError, match="multisig"):
         Output(1, TEMPLATE_MULTISIG, payload=bytes(32))
     with pytest.raises(ValueError, match="distinct"):
-        Output(1, TEMPLATE_MULTISIG, payload=bytes((2, 2)) + bytes(32) + bytes(32))
+        Output(1, TEMPLATE_MULTISIG, payload=bytes((2, 2)) + bytes(1952) + bytes(1952))
     with pytest.raises(ValueError, match="hashlock"):
         Output(1, TEMPLATE_HASHLOCK, payload=bytes(32))
 
@@ -217,6 +217,6 @@ def test_transaction_size_limit_is_enforced_on_construct_and_decode() -> None:
     oversized_outputs = tuple(Output(1, TEMPLATE_PKH, payload=bytes(32)) for _ in range(140))
 
     with pytest.raises(ValueError, match=str(MAX_TX_BYTES)):
-        Transaction(FORMAT_EPOCH, 0, 0, 0, (), oversized_outputs)
+        Transaction(FORMAT_EPOCH, SIG_TYPE_ML_DSA_65, 0, 0, (), oversized_outputs)
     with pytest.raises(TxDecodeError, match="max length"):
         Transaction.from_bytes(bytes(MAX_TX_BYTES + 1))

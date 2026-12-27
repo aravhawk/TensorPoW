@@ -7,9 +7,9 @@ from typing import Final
 
 from tensorpow.crypto.hash import HASH_LEN_BYTES
 from tensorpow.crypto.signatures import (
-    ED25519_PUBLIC_KEY_BYTES,
-    ED25519_SIGNATURE_BYTES,
-    SIG_TYPE_ED25519,
+    ML_DSA_65_PUBLIC_KEY_BYTES,
+    ML_DSA_65_SIGNATURE_BYTES,
+    SIG_TYPE_ML_DSA_65,
 )
 from tensorpow.state.utxo import (
     OUTPOINT_BYTES,
@@ -50,7 +50,8 @@ TX_LOCKHEIGHT_FLAG: Final[int] = 0x02
 KNOWN_TX_FLAGS: Final[int] = TX_LOCKTIME_FLAG | TX_LOCKHEIGHT_FLAG
 
 WITNESS_RAW: Final[int] = 0x00
-WITNESS_ED25519: Final[int] = 0x01
+WITNESS_ML_DSA_65: Final[int] = 0x01
+WITNESS_SIGNER_REF: Final[int] = 0x02
 
 OUT_PKH_DIRECT: Final[int] = 0x00
 OUT_PKH_SIGNER_REF: Final[int] = 0x01
@@ -121,21 +122,23 @@ def compress_tx(tx: Transaction) -> bytes:
 
     if not isinstance(tx, Transaction):
         raise TypeError("tx must be Transaction")
-    if tx.version != FORMAT_EPOCH or tx.sig_type != SIG_TYPE_ED25519:
+    if tx.version != FORMAT_EPOCH or tx.sig_type != SIG_TYPE_ML_DSA_65:
         raise TemplateCodecError("template codec supports only active default transaction fields")
 
     raw = tx.to_bytes()
     if len(raw) > MAX_TX_BYTES:
         raise TemplateCodecError("transaction exceeds MAX_TX_BYTES")
 
-    template_payload = _compress_template_payload(tx)
+    template_payload, witnesses = _compress_template_payload(tx)
     range_coded = _range_encode(template_payload)
     compressed = b"".join(
         (
             TEMPLATE_CODEC_MAGIC,
             bytes((TEMPLATE_RANGE_CODER_ADAPTIVE,)),
             len(template_payload).to_bytes(U32_BYTES, "little"),
+            len(range_coded).to_bytes(U32_BYTES, "little"),
             range_coded,
+            witnesses,
         )
     )
     return b"".join(
@@ -175,7 +178,7 @@ def decompress_tx(data: bytes) -> Transaction:
     return tx
 
 
-def _compress_template_payload(tx: Transaction) -> bytes:
+def _compress_template_payload(tx: Transaction) -> tuple[bytes, bytes]:
     payload = bytearray()
     tx_flags = 0
     if tx.locktime_ms != 0:
@@ -191,20 +194,29 @@ def _compress_template_payload(tx: Transaction) -> bytes:
     payload.extend(_uvarint(len(tx.inputs)))
     payload.extend(_uvarint(len(tx.outputs)))
 
+    # Signatures and keys are high entropy. Range-code the structure only and
+    # append witness bytes verbatim, sharing repeated keys within this object.
+    witnesses = bytearray()
     signer_hashes: list[bytes] = []
+    signer_indices: dict[bytes, int] = {}
     for input_ in tx.inputs:
         payload.extend(input_.previous_outpoint.to_bytes())
-        if _is_standard_ed25519_witness(input_.witness):
-            payload.append(WITNESS_ED25519)
-            signature = input_.witness[:ED25519_SIGNATURE_BYTES]
-            public_key = input_.witness[ED25519_SIGNATURE_BYTES:]
-            payload.extend(signature)
-            payload.extend(public_key)
-            signer_hashes.append(pubkey_hash(public_key))
-        else:
+        witness = input_.witness
+        if not _is_standard_ml_dsa_65_witness(witness):
             payload.append(WITNESS_RAW)
-            payload.extend(_uvarint(len(input_.witness)))
-            payload.extend(input_.witness)
+            payload.extend(_uvarint(len(witness)))
+            witnesses.extend(witness)
+            continue
+        public_key = witness[ML_DSA_65_SIGNATURE_BYTES:]
+        if public_key in signer_indices:
+            payload.append(WITNESS_SIGNER_REF)
+            payload.extend(_uvarint(signer_indices[public_key]))
+            witnesses.extend(witness[:ML_DSA_65_SIGNATURE_BYTES])
+        else:
+            payload.append(WITNESS_ML_DSA_65)
+            signer_indices[public_key] = len(signer_hashes)
+            signer_hashes.append(pubkey_hash(public_key))
+            witnesses.extend(witness)
 
     for output in tx.outputs:
         payload.extend(_uvarint(output.amount_matoms))
@@ -223,7 +235,7 @@ def _compress_template_payload(tx: Transaction) -> bytes:
     compressed = bytes(payload)
     if len(compressed) > MAX_TEMPLATE_COMPRESSED_BYTES:
         raise TemplateCodecError("compressed transaction exceeds maximum size")
-    return compressed
+    return compressed, bytes(witnesses)
 
 
 def _decompress_body(compressed: bytes) -> Transaction:
@@ -237,18 +249,17 @@ def _decompress_body(compressed: bytes) -> Transaction:
     template_payload_len = int.from_bytes(reader.bytes(U32_BYTES), "little")
     if template_payload_len > MAX_TEMPLATE_COMPRESSED_BYTES:
         raise TemplateCodecError("template payload length exceeds maximum")
-    range_bytes = reader.bytes(len(reader.data) - reader.offset)
-    reader.finish()
+    range_bytes = reader.bytes(int.from_bytes(reader.bytes(U32_BYTES), "little"))
     try:
         template_payload = _range_decode(range_bytes, template_payload_len)
-        return _decompress_template_payload(template_payload)
+        return _decompress_template_payload(template_payload, reader)
     except TemplateCodecError:
         raise
     except (TypeError, ValueError) as exc:
         raise TemplateCodecError("template range payload is malformed") from exc
 
 
-def _decompress_template_payload(template_payload: bytes) -> Transaction:
+def _decompress_template_payload(template_payload: bytes, witnesses: _Reader) -> Transaction:
     _require_bytes("template_payload", template_payload, max_len=MAX_TEMPLATE_COMPRESSED_BYTES)
     reader = _Reader(template_payload)
     tx_flags = reader.u8()
@@ -262,18 +273,25 @@ def _decompress_template_payload(template_payload: bytes) -> Transaction:
         raise TemplateCodecError("output_count must be nonzero")
 
     signer_hashes: list[bytes] = []
+    signer_keys: list[bytes] = []
     inputs = []
     for _ in range(input_count):
         previous_outpoint = reader.bytes(OUTPOINT_BYTES)
         witness_kind = reader.u8()
-        if witness_kind == WITNESS_ED25519:
-            signature = reader.bytes(ED25519_SIGNATURE_BYTES)
-            public_key = reader.bytes(ED25519_PUBLIC_KEY_BYTES)
+        if witness_kind == WITNESS_ML_DSA_65:
+            signature = witnesses.bytes(ML_DSA_65_SIGNATURE_BYTES)
+            public_key = witnesses.bytes(ML_DSA_65_PUBLIC_KEY_BYTES)
+            signer_keys.append(public_key)
             witness = signature + public_key
             signer_hashes.append(pubkey_hash(public_key))
+        elif witness_kind == WITNESS_SIGNER_REF:
+            index = reader.uvarint()
+            if index >= len(signer_keys):
+                raise TemplateCodecError("unknown witness signer reference")
+            witness = witnesses.bytes(ML_DSA_65_SIGNATURE_BYTES) + signer_keys[index]
         elif witness_kind == WITNESS_RAW:
             witness_len = reader.uvarint(max_value=TX_WITNESS_MAX_BYTES)
-            witness = reader.bytes(witness_len)
+            witness = witnesses.bytes(witness_len)
         else:
             raise TemplateCodecError("unknown witness kind")
         inputs.append(
@@ -289,6 +307,7 @@ def _decompress_template_payload(template_payload: bytes) -> Transaction:
             )
         )
 
+    witnesses.finish()
     outputs = []
     for _ in range(output_count):
         amount = reader.uvarint()
@@ -311,7 +330,7 @@ def _decompress_template_payload(template_payload: bytes) -> Transaction:
     reader.finish()
     return Transaction(
         version=FORMAT_EPOCH,
-        sig_type=SIG_TYPE_ED25519,
+        sig_type=SIG_TYPE_ML_DSA_65,
         locktime_ms=locktime_ms,
         lockheight=lockheight,
         inputs=tuple(inputs),
@@ -516,7 +535,7 @@ def _decode_output_payload(reader: _Reader, signer_hashes: list[bytes]) -> tuple
             raise TemplateCodecError("multisig pubkey_count outside range")
         if not 1 <= threshold <= pubkey_count:
             raise TemplateCodecError("multisig threshold outside range")
-        return TEMPLATE_MULTISIG, header + reader.bytes(pubkey_count * ED25519_PUBLIC_KEY_BYTES)
+        return TEMPLATE_MULTISIG, header + reader.bytes(pubkey_count * ML_DSA_65_PUBLIC_KEY_BYTES)
     if output_kind == OUT_HASHLOCK:
         lock_hash = reader.bytes(HASH_LEN_BYTES)
         return TEMPLATE_HASHLOCK, lock_hash + _decode_hashlock_inner_payload(reader)
@@ -529,7 +548,7 @@ def _encode_hashlock_inner_payload(payload: bytes) -> bytes:
     if len(payload) >= 2:
         threshold = payload[0]
         pubkey_count = payload[1]
-        expected_len = 2 + pubkey_count * ED25519_PUBLIC_KEY_BYTES
+        expected_len = 2 + pubkey_count * ML_DSA_65_PUBLIC_KEY_BYTES
         if (
             1 <= pubkey_count <= MULTISIG_MAX_KEYS
             and 1 <= threshold <= pubkey_count
@@ -551,12 +570,12 @@ def _decode_hashlock_inner_payload(reader: _Reader) -> bytes:
             raise TemplateCodecError("hashlock multisig pubkey_count outside range")
         if not 1 <= threshold <= pubkey_count:
             raise TemplateCodecError("hashlock multisig threshold outside range")
-        return header + reader.bytes(pubkey_count * ED25519_PUBLIC_KEY_BYTES)
+        return header + reader.bytes(pubkey_count * ML_DSA_65_PUBLIC_KEY_BYTES)
     raise TemplateCodecError("unknown hashlock inner template")
 
 
-def _is_standard_ed25519_witness(witness: bytes) -> bool:
-    return len(witness) == ED25519_SIGNATURE_BYTES + ED25519_PUBLIC_KEY_BYTES
+def _is_standard_ml_dsa_65_witness(witness: bytes) -> bool:
+    return len(witness) == ML_DSA_65_SIGNATURE_BYTES + ML_DSA_65_PUBLIC_KEY_BYTES
 
 
 def _uvarint(value: int) -> bytes:

@@ -8,13 +8,18 @@ from contextlib import contextmanager
 
 import tensorpow.net.graphene as graphene
 from tensorpow.chain.blocks import (
-    MAX_FRUIT_PAYLOAD_BYTES,
     Fruit,
     fruit_payload_size_bytes,
     tx_merkle_root,
 )
 from tensorpow.chain.headers import FruitHeader
-from tensorpow.crypto.signatures import SIG_TYPE_ED25519, SIG_TYPE_ED25519_BIT, sign
+from tensorpow.crypto.signatures import (
+    SIG_TYPE_ML_DSA_65,
+    SIG_TYPE_ML_DSA_65_BIT,
+    public_key_from_seed,
+    sign,
+)
+from tensorpow.limits import BASE_PAYLOAD_BYTES
 from tensorpow.mempool import Mempool
 from tensorpow.net import (
     CODEC_GRAPHENE,
@@ -28,8 +33,8 @@ from tensorpow.state.utxo import TEMPLATE_PKH, UTXO, Outpoint, UTXOSet
 from tensorpow.tx.script import pubkey_hash
 from tensorpow.tx.transaction import Input, Output, Transaction
 
-PUB1 = bytes.fromhex("343010a1aba8774dd1e6f4f0c3349bae6824908a1e64cd638dc2ed1bc625af1d")
 PRIV1 = bytes.fromhex("cd4f7f79a2b8168f5cbeccb55d415492fd3504e52ed4fe7b02ea404fede9a40b")
+PUB1 = public_key_from_seed(PRIV1)
 PKH1 = pubkey_hash(PUB1)
 
 
@@ -97,7 +102,7 @@ def test_sketch_meets_95_percent_compression_for_99_percent_overlap_fixture() ->
     sketch = announce_fruit(fruit)
     compression_pct = (len(fruit.serialize()) - len(sketch)) * 100 // len(fruit.serialize())
 
-    assert fruit_payload_size_bytes(transactions) == MAX_FRUIT_PAYLOAD_BYTES
+    assert fruit_payload_size_bytes(transactions) == BASE_PAYLOAD_BYTES
     assert len(receiver_has) * 100 // len(transactions) == GRAPHENE_RECEIVER_MEMPOOL_PCT
     assert compression_pct >= GRAPHENE_TARGET_COMPRESSION_PCT
 
@@ -133,7 +138,7 @@ def test_iblt_peel_rejects_non_self_clearing_pure_cell() -> None:
 def _fruit(transactions: tuple[bytes, ...]) -> Fruit:
     header = FruitHeader(
         version=FORMAT_EPOCH,
-        sig_type_supported=SIG_TYPE_ED25519_BIT,
+        sig_type_supported=SIG_TYPE_ML_DSA_65_BIT,
         parent_selected=bytes.fromhex("11" * 32),
         parent_bitmap=b"",
         latest_anchor=bytes.fromhex("22" * 32),
@@ -150,7 +155,7 @@ def _relay_tx(seed: int) -> Transaction:
     output = Output(999, TEMPLATE_PKH, payload=PKH1)
     unsigned = Transaction(
         version=FORMAT_EPOCH,
-        sig_type=SIG_TYPE_ED25519,
+        sig_type=SIG_TYPE_ML_DSA_65,
         locktime_ms=0,
         lockheight=0,
         inputs=(Input(utxo.outpoint),),

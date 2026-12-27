@@ -14,6 +14,7 @@ from typing import Final
 from urllib.parse import urlparse
 
 from tensorpow.crypto.hash import HASH_LEN_BYTES, hash_bytes
+from tensorpow.crypto.signatures import ML_DSA_65_PUBLIC_KEY_BYTES
 from tensorpow.genesis import (
     GENESIS_CHAIN_ID_MAINNET,
     GENESIS_CHAIN_ID_TESTNET,
@@ -98,8 +99,8 @@ def build_ceremony_document(args: argparse.Namespace) -> dict[str, object]:
 
     founder_public_key = _founder_public_key(args)
     ceremony_start_ms = _nonnegative_int("ceremony_start_ms", args.ceremony_start_ms)
-    bitcoin_hash = _hash_arg("bitcoin_block_hash", args.bitcoin_block_hash)
-    ethereum_hash = _hash_arg("ethereum_block_hash", args.ethereum_block_hash)
+    bitcoin_hash = _hex_arg("bitcoin_block_hash", args.bitcoin_block_hash)
+    ethereum_hash = _hex_arg("ethereum_block_hash", args.ethereum_block_hash)
     inputs = GenesisInputs.create(
         chain_id=args.chain_id,
         whitepaper_hash=_whitepaper_hash(args),
@@ -135,13 +136,15 @@ def build_ceremony_document(args: argparse.Namespace) -> dict[str, object]:
 
 def _whitepaper_hash(args: argparse.Namespace) -> bytes:
     if args.whitepaper_hash is not None:
-        return _hash_arg("whitepaper_hash", args.whitepaper_hash)
+        return _hex_arg("whitepaper_hash", args.whitepaper_hash)
     return hash_bytes(Path(args.whitepaper_file).read_bytes())
 
 
 def _founder_public_key(args: argparse.Namespace) -> bytes:
     if args.founder_public_key_hex is not None:
-        return _hash_arg("founder_public_key", args.founder_public_key_hex)
+        return _hex_arg(
+            "founder_public_key", args.founder_public_key_hex, ML_DSA_65_PUBLIC_KEY_BYTES
+        )
     password = os.environ.get(args.founder_password_env)
     if not password:
         raise GenesisError(f"{args.founder_password_env} must be set for --founder-keystore")
@@ -150,7 +153,7 @@ def _founder_public_key(args: argparse.Namespace) -> bytes:
     return wallet.public_key
 
 
-def _hash_arg(name: str, value: str) -> bytes:
+def _hex_arg(name: str, value: str, size: int = HASH_LEN_BYTES) -> bytes:
     if value == "" or value.strip() != value or value.lower() != value:
         raise GenesisError(f"{name} must be canonical lowercase hex")
     try:
@@ -159,8 +162,8 @@ def _hash_arg(name: str, value: str) -> bytes:
         raise GenesisError(f"{name} must be hex") from exc
     if decoded.hex() != value:
         raise GenesisError(f"{name} must be canonical lowercase hex")
-    if len(decoded) != HASH_LEN_BYTES:
-        raise GenesisError(f"{name} must decode to {HASH_LEN_BYTES} bytes")
+    if len(decoded) != size:
+        raise GenesisError(f"{name} must decode to {size} bytes")
     return decoded
 
 
@@ -177,11 +180,11 @@ def _selection_evidence(
         "bitcoin_confirmation_tip_height",
         args.bitcoin_confirmation_tip_height,
     )
-    bitcoin_tip_hash = _hash_arg(
+    bitcoin_tip_hash = _hex_arg(
         "bitcoin_confirmation_tip_hash",
         args.bitcoin_confirmation_tip_hash,
     )
-    bitcoin_source_content_hash = _hash_arg(
+    bitcoin_source_content_hash = _hex_arg(
         "bitcoin_source_content_blake3",
         args.bitcoin_source_content_blake3,
     )
@@ -206,11 +209,11 @@ def _selection_evidence(
         "ethereum_finalized_head_number",
         args.ethereum_finalized_head_number,
     )
-    ethereum_finalized_head_hash = _hash_arg(
+    ethereum_finalized_head_hash = _hex_arg(
         "ethereum_finalized_head_hash",
         args.ethereum_finalized_head_hash,
     )
-    ethereum_source_content_hash = _hash_arg(
+    ethereum_source_content_hash = _hex_arg(
         "ethereum_source_content_blake3",
         args.ethereum_source_content_blake3,
     )

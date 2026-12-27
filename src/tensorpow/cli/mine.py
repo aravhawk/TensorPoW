@@ -9,7 +9,7 @@ from collections.abc import Sequence
 from threading import Event
 
 from tensorpow.crypto.hash import HASH_LEN_BYTES
-from tensorpow.crypto.signatures import SIG_TYPE_ED25519_BIT
+from tensorpow.crypto.signatures import SIG_TYPE_ML_DSA_65_BIT
 from tensorpow.pow.challenge import FORMAT_EPOCH, GENESIS_PARENT_HASH, FruitPowHeader
 from tensorpow.pow.kernel import FRUIT_TARGET_LE
 from tensorpow.pow.miner import mine
@@ -31,7 +31,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         target = _decode_target(args.target)
         template = FruitPowHeader(
             version=FORMAT_EPOCH,
-            sig_type_supported=SIG_TYPE_ED25519_BIT,
+            sig_type_supported=SIG_TYPE_ML_DSA_65_BIT,
             effective_parent_hashes=(GENESIS_PARENT_HASH,),
             latest_anchor=GENESIS_PARENT_HASH,
             tx_merkle_root=GENESIS_PARENT_HASH,

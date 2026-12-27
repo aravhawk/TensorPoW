@@ -31,7 +31,7 @@ from tensorpow.chain.blocks import (
 from tensorpow.chain.headers import AnchorHeader, FruitHeader
 from tensorpow.consensus.anchor_daa import ANCHOR_INTERVAL_MS
 from tensorpow.crypto.hash import DOMAIN_SHARD_TREE, HASH_LEN_BYTES, domain_hash, hash_bytes
-from tensorpow.crypto.signatures import SIG_TYPE_ED25519_BIT
+from tensorpow.crypto.signatures import SIG_TYPE_ML_DSA_65_BIT
 from tensorpow.genesis import GENESIS_CHAIN_ID_TESTNET, GenesisInputs, build_genesis_artifact
 from tensorpow.mempool import ROOT_SHARD_ID
 from tensorpow.node import AnchorTemplate, NodeResult, TensorPowConfig, TensorPowNode
@@ -734,7 +734,9 @@ def _genesis_anchor(seed: str) -> Anchor:
             whitepaper_hash=hash_bytes(f"{seed}/genesis/whitepaper".encode()),
             bitcoin_block_hash=hash_bytes(f"{seed}/genesis/bitcoin".encode()),
             ethereum_block_hash=hash_bytes(f"{seed}/genesis/ethereum".encode()),
-            founder_pubkey_hash=hash_bytes(f"{seed}/genesis/founder".encode()),
+            founder_pubkey_hash=Wallet.from_seed(
+                hash_bytes(f"{seed}/genesis/founder".encode())
+            ).owner_pubkey_hash,
         )
     ).anchor
 
@@ -793,7 +795,7 @@ def _fruit(
     tx_bytes = tuple(tx.to_bytes() for tx in transactions)
     header = FruitHeader(
         version=FORMAT_EPOCH,
-        sig_type_supported=SIG_TYPE_ED25519_BIT,
+        sig_type_supported=SIG_TYPE_ML_DSA_65_BIT,
         parent_selected=parent_selected,
         parent_bitmap=b"",
         latest_anchor=latest_anchor,

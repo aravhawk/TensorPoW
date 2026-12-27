@@ -8,7 +8,7 @@ from dataclasses import dataclass
 import pytest
 
 from tensorpow.crypto.address import pubkey_to_address
-from tensorpow.crypto.signatures import sign
+from tensorpow.crypto.signatures import SIG_TYPE_ML_DSA_65, public_key_from_seed, sign
 from tensorpow.rpc.server import (
     INTERNAL_ERROR,
     INVALID_PARAMS,
@@ -26,8 +26,8 @@ from tensorpow.state import TEMPLATE_PKH, UTXO, Outpoint, UTXOSet
 from tensorpow.tx.script import pubkey_hash
 from tensorpow.tx.transaction import FORMAT_EPOCH, MAX_TX_BYTES, Input, Output, Transaction
 
-PUB1 = bytes.fromhex("343010a1aba8774dd1e6f4f0c3349bae6824908a1e64cd638dc2ed1bc625af1d")
 PRIV1 = bytes.fromhex("cd4f7f79a2b8168f5cbeccb55d415492fd3504e52ed4fe7b02ea404fede9a40b")
+PUB1 = public_key_from_seed(PRIV1)
 ADDRESS1 = pubkey_to_address(PUB1)
 PKH1 = pubkey_hash(PUB1)
 ROOT_SHARD_ID = 0
@@ -46,6 +46,11 @@ def test_all_rpc_methods_return_project_shaped_results() -> None:
     assert block["raw"] == b"block-body".hex()
 
     tx = _signed_tx(utxo, fee=250)
+    legacy = bytearray(tx.to_bytes())
+    legacy[2] = 0
+    rejected = _rpc(server, "sendrawtx", {"rawtx": legacy.hex()})
+    assert rejected["accepted"] is False
+    assert rejected["reason"] == "malformed_tx"
     sent = _rpc(server, "sendrawtx", {"rawtx": tx.to_bytes().hex()})
     assert sent["accepted"] is True
     assert sent["txid"] == tx.tx_id().hex()
@@ -497,7 +502,7 @@ def _signed_tx(utxo: UTXO, *, fee: int) -> Transaction:
     unsigned_input = Input(utxo.outpoint)
     unsigned_tx = Transaction(
         version=FORMAT_EPOCH,
-        sig_type=0,
+        sig_type=SIG_TYPE_ML_DSA_65,
         locktime_ms=0,
         lockheight=0,
         inputs=(unsigned_input,),

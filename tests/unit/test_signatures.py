@@ -1,17 +1,21 @@
-"""Tests for TensorPoW Ed25519 signature helpers."""
+"""Tests for TensorPoW ML-DSA-65 signature helpers."""
 
 from __future__ import annotations
 
+import hashlib
+from pathlib import Path
+
 import pytest
 from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PublicKey
 
 from tensorpow.crypto import signatures
 from tensorpow.crypto.signatures import (
-    ED25519_PRIVATE_KEY_BYTES,
-    ED25519_PUBLIC_KEY_BYTES,
-    ED25519_SIGNATURE_BYTES,
-    SIG_TYPE_ED25519,
-    SIG_TYPE_ML_DSA_RESERVED,
+    ML_DSA_65_PRIVATE_KEY_BYTES,
+    ML_DSA_65_PUBLIC_KEY_BYTES,
+    ML_DSA_65_SIGNATURE_BYTES,
+    SIG_TYPE_LEGACY,
+    SIG_TYPE_ML_DSA_65,
     Keypair,
     sign,
     verify,
@@ -19,33 +23,35 @@ from tensorpow.crypto.signatures import (
     verify_by_sig_type,
 )
 
-RFC8032_TEST1_PRIVATE_KEY = bytes.fromhex(
-    "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+# OpenSSL 3.5 pkeyutl -sign -rawin -pkeyopt deterministic:1 with the
+# TensorPoW context, seed 00..1f and the nine ASCII bytes below.
+MESSAGE = b"TensorPoW"
+SEED = bytes(range(32))
+PUBLIC_KEY = signatures.public_key_from_seed(SEED)
+SIGNATURE = bytes.fromhex(
+    (Path(__file__).parents[1] / "determinism/vectors/ml_dsa_65.hex").read_text()
 )
-RFC8032_TEST1_PUBLIC_KEY = bytes.fromhex(
-    "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
-)
-RFC8032_TEST1_SIGNATURE = bytes.fromhex(
-    "e5564300c360ac729086e2cc806e828a"
-    "84877f1eb8e5d974d873e06522490155"
-    "5fb8821590a33bacc61e39701cf9b46b"
-    "d25bf5f0595bbe24655141438e7a100b"
-)
-
-
-# A genuine public key and an encoding-valid signature shape (R = a real point, S = 0),
-# for tests that stub the curve verification itself.
-_REAL_KEY = bytes.fromhex("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c")
-_NEUTRAL_SIGNATURE = _REAL_KEY + bytes(32)
 
 
 def _corrupt(value: bytes) -> bytes:
     return bytes((value[0] ^ 0x01,)) + value[1:]
 
 
-def test_rfc8032_known_answer_vector_signs_and_verifies() -> None:
-    assert sign(b"", RFC8032_TEST1_PRIVATE_KEY) == RFC8032_TEST1_SIGNATURE
-    assert verify(b"", RFC8032_TEST1_SIGNATURE, RFC8032_TEST1_PUBLIC_KEY)
+@pytest.mark.determinism
+def test_fips204_seed_and_known_signature() -> None:
+    assert hashlib.sha256(PUBLIC_KEY).hexdigest() == (
+        "d666806e11cee19a7c989f7445f90dd419cf4d2d51db8c0fdb4c0f0a542238c9"
+    )
+    assert verify(MESSAGE, SIGNATURE, PUBLIC_KEY)
+    # Provider signing is hedged, so verify its output against the pinned public key.
+    key = MLDSA65PublicKey.from_public_bytes(PUBLIC_KEY)
+    signature = sign(MESSAGE, SEED)
+    key.verify(signature, MESSAGE, b"TensorPoW/ML-DSA-65/v1")
+    with pytest.raises(InvalidSignature):
+        key.verify(signature, MESSAGE)
+    with pytest.raises(InvalidSignature):
+        key.verify(signature, MESSAGE, b"another protocol")
+    assert verify(b"", sign(b"", SEED), PUBLIC_KEY)
 
 
 def test_keypair_generate_returns_raw_key_bytes_and_round_trips() -> None:
@@ -53,15 +59,15 @@ def test_keypair_generate_returns_raw_key_bytes_and_round_trips() -> None:
     message = b"tensorpow signature smoke"
     signature = sign(message, keypair.private_key)
 
-    assert len(keypair.public_key) == ED25519_PUBLIC_KEY_BYTES
-    assert len(keypair.private_key) == ED25519_PRIVATE_KEY_BYTES
-    assert len(signature) == ED25519_SIGNATURE_BYTES
+    assert len(keypair.public_key) == ML_DSA_65_PUBLIC_KEY_BYTES
+    assert len(keypair.private_key) == ML_DSA_65_PRIVATE_KEY_BYTES
+    assert len(signature) == ML_DSA_65_SIGNATURE_BYTES
     assert verify(message, signature, keypair.public_key)
 
 
 def test_sign_rejects_malformed_inputs() -> None:
     with pytest.raises(TypeError):
-        sign("message", RFC8032_TEST1_PRIVATE_KEY)  # type: ignore[arg-type]
+        sign("message", SEED)  # type: ignore[arg-type]
     with pytest.raises(TypeError):
         sign(b"message", "private")  # type: ignore[arg-type]
     with pytest.raises(ValueError):
@@ -70,25 +76,25 @@ def test_sign_rejects_malformed_inputs() -> None:
 
 def test_verify_rejects_malformed_inputs() -> None:
     with pytest.raises(TypeError):
-        verify("message", RFC8032_TEST1_SIGNATURE, RFC8032_TEST1_PUBLIC_KEY)  # type: ignore[arg-type]
+        verify("message", SIGNATURE, PUBLIC_KEY)  # type: ignore[arg-type]
     with pytest.raises(TypeError):
-        verify(b"", "signature", RFC8032_TEST1_PUBLIC_KEY)  # type: ignore[arg-type]
+        verify(MESSAGE, "signature", PUBLIC_KEY)  # type: ignore[arg-type]
     with pytest.raises(TypeError):
-        verify(b"", RFC8032_TEST1_SIGNATURE, "public")  # type: ignore[arg-type]
+        verify(MESSAGE, SIGNATURE, "public")  # type: ignore[arg-type]
 
-    assert not verify(b"", RFC8032_TEST1_SIGNATURE[:-1], RFC8032_TEST1_PUBLIC_KEY)
-    assert not verify(b"", RFC8032_TEST1_SIGNATURE, RFC8032_TEST1_PUBLIC_KEY[:-1])
-    assert not verify(b"wrong", RFC8032_TEST1_SIGNATURE, RFC8032_TEST1_PUBLIC_KEY)
-    assert not verify(b"", _corrupt(RFC8032_TEST1_SIGNATURE), RFC8032_TEST1_PUBLIC_KEY)
+    assert not verify(MESSAGE, SIGNATURE[:-1], PUBLIC_KEY)
+    assert not verify(MESSAGE, SIGNATURE, PUBLIC_KEY[:-1])
+    assert not verify(b"wrong", SIGNATURE, PUBLIC_KEY)
+    assert not verify(MESSAGE, _corrupt(SIGNATURE), PUBLIC_KEY)
 
 
 def test_keypair_constructor_rejects_malformed_lengths_and_types() -> None:
     with pytest.raises(ValueError):
-        Keypair(public_key=b"short", private_key=RFC8032_TEST1_PRIVATE_KEY)
+        Keypair(public_key=b"short", private_key=SEED)
     with pytest.raises(ValueError):
-        Keypair(public_key=RFC8032_TEST1_PUBLIC_KEY, private_key=b"short")
+        Keypair(public_key=PUBLIC_KEY, private_key=b"short")
     with pytest.raises(TypeError):
-        Keypair(public_key="public", private_key=RFC8032_TEST1_PRIVATE_KEY)  # type: ignore[arg-type]
+        Keypair(public_key="public", private_key=SEED)  # type: ignore[arg-type]
 
 
 def test_verify_batch_accepts_all_valid_items_and_empty_batch() -> None:
@@ -128,10 +134,11 @@ def test_verify_batch_short_circuits_after_first_rejection(monkeypatch: pytest.M
     calls = 0
 
     class FakePublicKey:
-        def verify(self, signature: bytes, message: bytes) -> None:
+        def verify(self, signature: bytes, message: bytes, context: bytes) -> None:
+            assert context == signatures.SIGNATURE_CONTEXT
             nonlocal calls
             calls += 1
-            if signature == b"bad".ljust(ED25519_SIGNATURE_BYTES, b"\x00"):
+            if signature == b"bad".ljust(ML_DSA_65_SIGNATURE_BYTES, b"\x00"):
                 raise InvalidSignature
 
     def fake_load_public_key(public_key: bytes) -> FakePublicKey | None:
@@ -141,9 +148,9 @@ def test_verify_batch_short_circuits_after_first_rejection(monkeypatch: pytest.M
 
     assert not verify_batch(
         [
-            (b"message-0", b"good".ljust(ED25519_SIGNATURE_BYTES, b"\x00"), _REAL_KEY),
-            (b"message-1", b"bad".ljust(ED25519_SIGNATURE_BYTES, b"\x00"), _REAL_KEY),
-            (b"message-2", b"good".ljust(ED25519_SIGNATURE_BYTES, b"\x00"), _REAL_KEY),
+            (b"message-0", b"good".ljust(ML_DSA_65_SIGNATURE_BYTES, b"\x00"), PUBLIC_KEY),
+            (b"message-1", b"bad".ljust(ML_DSA_65_SIGNATURE_BYTES, b"\x00"), PUBLIC_KEY),
+            (b"message-2", b"good".ljust(ML_DSA_65_SIGNATURE_BYTES, b"\x00"), PUBLIC_KEY),
         ]
     )
     assert calls == 2
@@ -153,7 +160,8 @@ def test_verify_batch_reuses_loaded_public_keys(monkeypatch: pytest.MonkeyPatch)
     loads = 0
 
     class FakePublicKey:
-        def verify(self, signature: bytes, message: bytes) -> None:
+        def verify(self, signature: bytes, message: bytes, context: bytes) -> None:
+            assert context == signatures.SIGNATURE_CONTEXT
             return None
 
     def fake_load_public_key(public_key: bytes) -> FakePublicKey | None:
@@ -165,37 +173,37 @@ def test_verify_batch_reuses_loaded_public_keys(monkeypatch: pytest.MonkeyPatch)
 
     assert verify_batch(
         [
-            (b"message-0", _NEUTRAL_SIGNATURE, _REAL_KEY),
-            (b"message-1", _NEUTRAL_SIGNATURE, _REAL_KEY),
-            (b"message-2", _NEUTRAL_SIGNATURE, _REAL_KEY),
+            (b"message-0", SIGNATURE, PUBLIC_KEY),
+            (b"message-1", SIGNATURE, PUBLIC_KEY),
+            (b"message-2", SIGNATURE, PUBLIC_KEY),
         ]
     )
     assert loads == 1
 
 
-def test_verify_by_sig_type_dispatches_ed25519_and_rejects_unknown_types() -> None:
+def test_verify_by_sig_type_dispatches_ml_dsa_65_and_rejects_unknown_types() -> None:
     assert verify_by_sig_type(
-        SIG_TYPE_ED25519,
-        b"",
-        RFC8032_TEST1_SIGNATURE,
-        RFC8032_TEST1_PUBLIC_KEY,
+        SIG_TYPE_ML_DSA_65,
+        MESSAGE,
+        SIGNATURE,
+        PUBLIC_KEY,
     )
     assert not verify_by_sig_type(
-        SIG_TYPE_ML_DSA_RESERVED,
-        b"",
-        RFC8032_TEST1_SIGNATURE,
-        RFC8032_TEST1_PUBLIC_KEY,
+        SIG_TYPE_LEGACY,
+        MESSAGE,
+        SIGNATURE,
+        PUBLIC_KEY,
     )
     assert not verify_by_sig_type(
         255,
-        b"",
-        RFC8032_TEST1_SIGNATURE,
-        RFC8032_TEST1_PUBLIC_KEY,
+        MESSAGE,
+        SIGNATURE,
+        PUBLIC_KEY,
     )
     with pytest.raises(TypeError):
-        verify_by_sig_type("0", b"", RFC8032_TEST1_SIGNATURE, RFC8032_TEST1_PUBLIC_KEY)  # type: ignore[arg-type]
+        verify_by_sig_type("0", MESSAGE, SIGNATURE, PUBLIC_KEY)  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="bool"):
-        verify_by_sig_type(False, b"", RFC8032_TEST1_SIGNATURE, RFC8032_TEST1_PUBLIC_KEY)
+        verify_by_sig_type(False, MESSAGE, SIGNATURE, PUBLIC_KEY)
 
 
 def test_verify_by_sig_type_uses_dispatch_table(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -208,72 +216,25 @@ def test_verify_by_sig_type_uses_dispatch_table(monkeypatch: pytest.MonkeyPatch)
     assert not verify_by_sig_type(42, b"wrong", b"signature", b"public")
 
 
-def _edwards_add(p1: tuple[int, int], p2: tuple[int, int]) -> tuple[int, int]:
-    field = 2**255 - 19
-    d = (-121665 * pow(121666, field - 2, field)) % field
-    (x1, y1), (x2, y2) = p1, p2
-    common = d * x1 * x2 * y1 * y2 % field
-    x3 = (x1 * y2 + x2 * y1) * pow(1 + common, field - 2, field) % field
-    y3 = (y1 * y2 + x1 * x2) * pow(1 - common, field - 2, field) % field
-    return x3, y3
-
-
-def _decode_point(encoded: bytes) -> tuple[int, int] | None:
-    field = 2**255 - 19
-    d = (-121665 * pow(121666, field - 2, field)) % field
-    y = int.from_bytes(encoded, "little") & ((1 << 255) - 1)
-    sign = encoded[31] >> 7
-    if y >= field:
-        return None
-    x2 = (y * y - 1) * pow(d * y * y + 1, field - 2, field) % field
-    x = pow(x2, (field + 3) // 8, field)
-    if (x * x - x2) % field:
-        x = x * pow(2, (field - 1) // 4, field) % field
-    if (x * x - x2) % field:
-        return None
-    if x % 2 != sign:
-        x = (field - x) % field
-    return x, y
-
-
-def test_small_order_blocklist_matches_curve_arithmetic() -> None:
-    """I-2: every blocklisted encoding really is a small-order point (8P == identity)."""
-
-    from tensorpow.crypto import signatures as module
-
-    for masked in module._SMALL_ORDER_ENCODINGS_MASKED:
-        for sign_bit in (0, 0x80):
-            encoded = masked[:31] + bytes((masked[31] | sign_bit,))
-            point = _decode_point(encoded)
-            if point is None:
-                continue
-            accumulator = (0, 1)
-            for _ in range(8):
-                accumulator = _edwards_add(accumulator, point)
-            assert accumulator == (0, 1)
-    honest = Keypair.generate()
-    assert module.strict_encoding_ok(sign(b"m", honest.private_key), honest.public_key)
-
-
-def test_non_canonical_and_small_order_encodings_are_rejected() -> None:
-    """I-2: acceptance does not depend on OpenSSL's choices for edge-case encodings."""
-
-    from tensorpow.crypto import signatures as module
-
-    keypair = Keypair.generate()
-    message = b"edge cases"
-    signature = sign(message, keypair.private_key)
-    assert verify(message, signature, keypair.public_key)
-
-    s_value = int.from_bytes(signature[32:], "little")
-    malleated = signature[:32] + (s_value + module.ED25519_GROUP_ORDER).to_bytes(32, "little")
-    assert not verify(message, malleated, keypair.public_key)
-
-    identity = bytes.fromhex("01" + "00" * 31)
-    assert not verify(message, signature, identity)
-    assert not verify(message, identity + bytes(32), keypair.public_key)
-    non_canonical_y = (2**255 - 19 + 1).to_bytes(32, "little")
-    assert not module.strict_encoding_ok(signature, non_canonical_y)
-    order_two_signed = bytes.fromhex("ec" + "ff" * 31)
-    assert not module.strict_encoding_ok(signature, order_two_signed)
-    assert not verify_batch([(message, signature, identity)])
+@pytest.mark.determinism
+def test_rejects_malformed_fips204_encodings_and_legacy_material() -> None:
+    # The final 61 bytes encode 55 hint slots and six cumulative counts.
+    prefix = SIGNATURE[:-61]
+    for malformed in (
+        prefix + bytes(55) + bytes([56] * 6),
+        prefix + bytes(55) + bytes([1, 0, 0, 0, 0, 0]),
+        prefix + bytes([3, 3]) + bytes(53) + bytes([2] * 6),
+        prefix + bytes([4, 3]) + bytes(53) + bytes([2] * 6),
+        prefix + bytes(54) + b"\x01" + bytes(6),
+        SIGNATURE + b"\x00",
+        bytes(64),
+    ):
+        assert not verify(MESSAGE, malformed, PUBLIC_KEY)
+        assert not verify_batch([(MESSAGE, malformed, PUBLIC_KEY)])
+    for key in (PUBLIC_KEY + b"\x00", PUBLIC_KEY[:-1], _corrupt(PUBLIC_KEY), bytes(32)):
+        assert not verify(MESSAGE, SIGNATURE, key)
+        assert not verify_batch([(MESSAGE, SIGNATURE, key)])
+    with pytest.raises(ValueError, match="does not match"):
+        Keypair(PUBLIC_KEY, bytes(32))
+    with pytest.raises(ValueError):
+        sign(MESSAGE, SEED + b"\x00")

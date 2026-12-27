@@ -62,14 +62,15 @@
     },
     {
       "name": "sendrawtx",
-      "description": "Validate and relay a canonical transaction.",
+      "description": "Validate and relay a canonical ML-DSA-65 transaction (sig_type 1).",
       "params": [
         {
           "name": "rawtx",
           "required": true,
           "schema": {
             "type": "string",
-            "pattern": "^[0-9a-fA-F]*$"
+            "pattern": "^([0-9a-f]{2})*$",
+            "maxLength": 122880
           }
         }
       ],
@@ -82,7 +83,7 @@
     },
     {
       "name": "getbalance",
-      "description": "Return spendable balance for an address.",
+      "description": "Return spendable balance for a Tensorcoin ML-DSA-65 address.",
       "params": [
         {
           "name": "address",
@@ -101,7 +102,7 @@
     },
     {
       "name": "getutxos",
-      "description": "Return spendable UTXOs for an address.",
+      "description": "Return spendable UTXOs for a Tensorcoin ML-DSA-65 address.",
       "params": [
         {
           "name": "address",

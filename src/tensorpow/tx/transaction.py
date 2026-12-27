@@ -13,7 +13,16 @@ from tensorpow.crypto.hash import (
     HASH_LEN_BYTES,
     domain_hash,
 )
-from tensorpow.crypto.signatures import ED25519_PUBLIC_KEY_BYTES, SIG_TYPE_ED25519
+from tensorpow.crypto.signatures import ML_DSA_65_PUBLIC_KEY_BYTES, SIG_TYPE_ML_DSA_65
+from tensorpow.limits import (
+    BASE_FIELD_BYTES,
+    BASE_PAYLOAD_BYTES,
+    PUBLIC_KEY_EXPANSION,
+    witness_expansion,
+)
+from tensorpow.limits import MAX_TX_BYTES as MAX_TX_BYTES
+from tensorpow.limits import MULTISIG_MAX_KEYS as MULTISIG_MAX_KEYS
+from tensorpow.limits import TX_WITNESS_MAX_BYTES as TX_WITNESS_MAX_BYTES
 from tensorpow.state.utxo import (
     ACTIVE_TEMPLATES,
     MAX_SUPPLY_MATOMS,
@@ -23,6 +32,7 @@ from tensorpow.state.utxo import (
     TEMPLATE_PKH,
     TX_OUTPUT_PAYLOAD_MAX_BYTES,
     Outpoint,
+    parse_multisig_payload,
 )
 
 FORMAT_EPOCH: Final[int] = 0
@@ -37,15 +47,12 @@ U16_MAX: Final[int] = 0xFFFF
 U32_MAX: Final[int] = 0xFFFFFFFF
 U64_MAX: Final[int] = 0xFFFFFFFFFFFFFFFF
 
-MAX_TX_BYTES: Final[int] = 8192
 TX_SEQUENCE_FINAL: Final[int] = 0xFFFFFFFF
-TX_WITNESS_MAX_BYTES: Final[int] = 2048
 COINBASE_INPUT_COUNT: Final[int] = 0
 
 TX_HEADER_BYTES: Final[int] = U16_BYTES + U8_BYTES + U64_BYTES + U64_BYTES + U16_BYTES
 INPUT_FIXED_BYTES: Final[int] = OUTPOINT_BYTES + U32_BYTES + U16_BYTES
 OUTPUT_FIXED_BYTES: Final[int] = U64_BYTES + U16_BYTES + U64_BYTES + U64_BYTES + U16_BYTES
-MULTISIG_MAX_KEYS: Final[int] = 15
 
 
 class TxDecodeError(ValueError):
@@ -67,6 +74,8 @@ class Input:
         if self.sequence != TX_SEQUENCE_FINAL:
             raise ValueError("sequence must equal TX_SEQUENCE_FINAL")
         _require_bytes("witness", self.witness, max_len=TX_WITNESS_MAX_BYTES)
+        if len(self.witness) > BASE_FIELD_BYTES and not witness_expansion(self.witness):
+            raise ValueError("witness exceeds base limit without a standard signature layout")
 
     @classmethod
     def from_bytes(cls, data: bytes) -> Input:
@@ -166,8 +175,17 @@ class Transaction:
         _require_u64("lockheight", self.lockheight)
         _require_inputs(self.inputs)
         _require_outputs(self.outputs)
-        if len(self.to_bytes()) > MAX_TX_BYTES:
-            raise ValueError(f"transaction exceeds {MAX_TX_BYTES} bytes")
+        size = len(self.to_bytes())
+        if size > MAX_TX_BYTES or size - self.crypto_expansion() > BASE_PAYLOAD_BYTES:
+            raise ValueError(f"transaction exceeds {MAX_TX_BYTES} bytes or base payload budget")
+
+    def crypto_expansion(self) -> int:
+        """Extra serialized bytes reserved for the larger signature and key slots."""
+        expansion = sum(witness_expansion(item.witness) for item in self.inputs)
+        for output in self.outputs:
+            # Validated multisig keys are contiguous, with at most 34 prefix bytes.
+            expansion += len(output.payload) // ML_DSA_65_PUBLIC_KEY_BYTES * PUBLIC_KEY_EXPANSION
+        return expansion
 
     @classmethod
     def coinbase(
@@ -176,7 +194,7 @@ class Transaction:
         *,
         locktime_ms: int = 0,
         lockheight: int = 0,
-        sig_type: int = SIG_TYPE_ED25519,
+        sig_type: int = SIG_TYPE_ML_DSA_65,
     ) -> Transaction:
         """Build a zero-input coinbase transaction."""
 
@@ -379,7 +397,7 @@ def _require_format_epoch(value: int) -> None:
 
 def _require_sig_type(value: int) -> None:
     _require_u8("sig_type", value)
-    if value != SIG_TYPE_ED25519:
+    if value != SIG_TYPE_ML_DSA_65:
         raise ValueError("sig_type must be an active signature type")
 
 
@@ -411,7 +429,7 @@ def _require_template_payload(template_id: int, payload: bytes) -> None:
             raise ValueError("PKH template payload must be 32 bytes")
         return
     if template_id == TEMPLATE_MULTISIG:
-        _require_multisig_payload(payload)
+        parse_multisig_payload(payload)
         return
     if template_id == TEMPLATE_HASHLOCK:
         if len(payload) <= HASH_LEN_BYTES:
@@ -424,27 +442,7 @@ def _require_template_payload(template_id: int, payload: bytes) -> None:
 def _require_inner_template_payload(payload: bytes) -> None:
     if len(payload) == HASH_LEN_BYTES:
         return
-    _require_multisig_payload(payload)
-
-
-def _require_multisig_payload(payload: bytes) -> None:
-    if len(payload) < 2:
-        raise ValueError("multisig template payload is truncated")
-    threshold = payload[0]
-    pubkey_count = payload[1]
-    if not 1 <= pubkey_count <= MULTISIG_MAX_KEYS:
-        raise ValueError("multisig template pubkey_count outside range")
-    if not 1 <= threshold <= pubkey_count:
-        raise ValueError("multisig template threshold outside range")
-    expected_len = 2 + pubkey_count * ED25519_PUBLIC_KEY_BYTES
-    if len(payload) != expected_len:
-        raise ValueError("multisig template payload length mismatch")
-    public_keys = tuple(
-        payload[offset : offset + ED25519_PUBLIC_KEY_BYTES]
-        for offset in range(2, len(payload), ED25519_PUBLIC_KEY_BYTES)
-    )
-    if len(set(public_keys)) != len(public_keys):
-        raise ValueError("multisig template public keys must be distinct")
+    parse_multisig_payload(payload)
 
 
 def _require_u8(name: str, value: int) -> None:

@@ -222,15 +222,15 @@ transaction IDs, signature hashes, outpoints, UTXO values, Merkle nodes,
 addresses, genesis, shard trees, fee floors, and data-availability
 samples.
 
-Ed25519 is the only active signature type at genesis. Transaction inputs
-carry a signature type, and verifiers dispatch through a fixed signature
-table. Unknown signature types fail validation. The reserved
-post-quantum signature identifier does not validate until a hardfork
-activates rules for it.
+FIPS 204 ML-DSA-65 is the only active signature scheme from genesis. The
+transaction type is 1 and the fruit capability mask is 2. Signers use
+the context `TensorPoW/ML-DSA-65/v1`. A 32-byte recovery seed yields a
+1,952-byte raw public key. Each signature is 3,309 bytes. Classical
+libp2p peer identities cannot authorize spends.
 
 Tensorcoin addresses are lowercase Bech32m strings with the
 human-readable part `tsc`. The payload is
-`BLAKE3(DOMAIN_ADDRESS || ed25519_public_key)`, converted from 8-bit
+`BLAKE3(DOMAIN_ADDRESS || ml_dsa_65_public_key)`, converted from 8-bit
 bytes to 5-bit Bech32m words. Mixed case, wrong HRP, invalid checksums,
 invalid padding, and wrong decoded payload lengths are invalid.
 
@@ -280,7 +280,8 @@ parent, a bitmap of additional parents selected from the latest anchor's
 parent candidate list, the latest anchor, the transaction Merkle root,
 timestamp, shard id, and nonce. A fruit body must include a coinbase
 transaction first and may then carry non-coinbase transactions for its
-shard. The aggregate fruit payload is capped at 8 KB.
+shard. The aggregate fruit payload is capped at 64 KiB, with an 8 KiB
+base budget excluding key and signature expansion.
 
 Anchors commit ordering and global interval state. An anchor header
 commits to its parent anchor, the covered fruit set, the parent
@@ -307,10 +308,13 @@ affect validity.
 
 == 6. Transactions, Scripts, and UTXO State
 <transactions-scripts-and-utxo-state>
-A transaction ID is `BLAKE3(DOMAIN_TX_ID || canonical_tx_bytes)`. A
-signature hash is
-`BLAKE3(DOMAIN_TX_SIGHASH || canonical_tx_bytes_with_empty_witnesses || input_index_le)`.
-Transaction size is capped at 8 KB.
+Transaction IDs hash the canonical transaction with empty witnesses
+under `DOMAIN_TX_ID`. Fruit Merkle roots commit to the complete signed
+bytes through `DOMAIN_TX_WITNESS_ID`, so randomized signatures do not
+alter routing. A signature hash is
+`BLAKE3(DOMAIN_TX_SIGHASH || canonical_tx_bytes_with_empty_witnesses || input_index_u32_le || all_spent_amounts_u64_le)`.
+Transactions are limited to 60 KiB serialized and the same 8 KiB base
+budget as fruits.
 
 Transaction inputs reference 36-byte outpoints: a 32-byte transaction ID
 and a 4-byte little-endian output index. Outputs carry a matom amount,
@@ -321,7 +325,7 @@ must not mint more than the assigned subsidy plus tips.
 Active output templates are:
 
 - `TEMPLATE_PKH`, whose payload is an owner public-key hash and whose
-  witness is an Ed25519 signature plus public key.
+  witness is an ML-DSA-65 signature plus public key.
 - `TEMPLATE_MULTISIG`, whose payload is a threshold and bounded
   public-key list.
 - `TEMPLATE_HASHLOCK`, whose witness reveals a BLAKE3 preimage before
@@ -404,10 +408,10 @@ miner that included the transaction.
 == 10. Genesis Commitment
 <genesis-commitment>
 Genesis construction is deterministic and public. The genesis commitment
-hashes the mainnet chain id, era marker, whitepaper hash, selected
-Bitcoin block hash, selected Ethereum block hash, founder permanent
-identity public-key hash, empty UTXO root, initial shard-tree root, and
-initial fee-floor root:
+hashes the mainnet chain id, era marker `tensorpow-2026-ml-dsa-65`,
+whitepaper hash, selected Bitcoin block hash, selected Ethereum block
+hash, founder permanent identity public-key hash, empty UTXO root,
+initial shard-tree root, and initial fee-floor root:
 
 ```text
 genesis_commitment = BLAKE3(
@@ -464,7 +468,7 @@ Current implementation evidence is tied to these test files:
     [Header, block, and Merkle
     canonicalization], [`tests/unit/test_headers.py`,
     `tests/unit/test_blocks.py`, `tests/unit/test_hash.py`],
-    [Ed25519 dispatch and Bech32m address
+    [ML-DSA-65 dispatch and Bech32m address
     validation], [`tests/unit/test_signatures.py`,
     `tests/unit/test_address.py`],
     [Transaction decoding, scripts, lock checks, and malformed input

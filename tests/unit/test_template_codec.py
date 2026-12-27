@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 import tensorpow.codec.template as template_codec
@@ -15,19 +17,25 @@ from tensorpow.codec.template import (
     decompress_tx,
 )
 from tensorpow.crypto.hash import hash_bytes
+from tensorpow.crypto.signatures import SIG_TYPE_ML_DSA_65, public_key_from_seed, sign
 from tensorpow.state.utxo import TEMPLATE_HASHLOCK, TEMPLATE_MULTISIG, TEMPLATE_PKH, Outpoint
+from tensorpow.tx.script import pubkey_hash
 from tensorpow.tx.transaction import FORMAT_EPOCH, Input, Output, Transaction
 
 MESSAGE_SIGNATURE = bytes.fromhex(
-    "e29ead045bb9a506ae2cff64ebccf620afebbdfff03339ae433b8af371a2331ee"
-    "4ea4e5086a835ae05420fd45f7566972849f6791dba94f05929b7645c68ce03"
+    (Path(__file__).parents[1] / "determinism/vectors/ml_dsa_65.hex").read_text()
 )
-PUBLIC_KEY_1 = bytes.fromhex("343010a1aba8774dd1e6f4f0c3349bae6824908a1e64cd638dc2ed1bc625af1d")
-PUBLIC_KEY_2 = bytes.fromhex("ad5e8be40705840112d69a3fcd1603c2974a356878b4491744a6d62ae5c72a43")
-PKH_1 = bytes.fromhex("ce0d4ef3ea76c782c6ca2b6368b11c3509324d43d58c76511d2bac9c7a32e650")
-PKH_2 = bytes.fromhex("dfadc17a9f2c11c59bc3e629b8368bf0632868ec14f3fedbe5fbde109284cbf4")
+PUBLIC_KEY_1 = public_key_from_seed(bytes(range(32)))
+PUBLIC_KEY_2 = public_key_from_seed(bytes(range(1, 33)))
+PKH_1 = pubkey_hash(PUBLIC_KEY_1)
+PKH_2 = pubkey_hash(PUBLIC_KEY_2)
 
-REFERENCE_COMPRESSED_TX_HEX = (
+REFERENCE_HEADER_HEX = (
+    "010046150000e814000054505443014f0000004e000000000201f61fa0655b39d9040a79"
+    "1329c87da1f95993f1a0cbebcbaa65c3ca5ee0492db9a4e2ac0193b4f0927801e659834b"
+    "fdc6b63f2e2560eb99b4b6a6880acf1cda0cfb76e93d2e8dfd64dba160"
+)
+LEGACY_COMPRESSED_TX_HEX = (
     "010019010000b80000005450544301af000000000201f61fa0655b39d9040a791329c87d"
     "a1f95993f1a0cbebcbaa65c3ca5ee0492db9a4e2ac01cb20dd5dde15be280c29e591b"
     "51478945e9dc44c9797ed73c968b51cc658352356aa03e8acc0bd055d8b0b89e7e806"
@@ -44,7 +52,7 @@ def _outpoint(index: int = 7) -> Outpoint:
 def _typical_pkh_tx() -> Transaction:
     return Transaction(
         version=FORMAT_EPOCH,
-        sig_type=0,
+        sig_type=SIG_TYPE_ML_DSA_65,
         locktime_ms=0,
         lockheight=0,
         inputs=(Input(_outpoint(), witness=MESSAGE_SIGNATURE + PUBLIC_KEY_1),),
@@ -59,14 +67,40 @@ def test_template_codec_round_trip_reference_vector_and_compression_ratio() -> N
     tx = _typical_pkh_tx()
     compressed = compress_tx(tx)
 
-    assert compressed.hex() == REFERENCE_COMPRESSED_TX_HEX
+    assert compressed == bytes.fromhex(REFERENCE_HEADER_HEX) + MESSAGE_SIGNATURE + PUBLIC_KEY_1
+    with pytest.raises(TemplateCodecError):
+        decompress_tx(bytes.fromhex(LEGACY_COMPRESSED_TX_HEX))
     assert decompress_tx(compressed).to_bytes() == tx.to_bytes()
     assert compress_tx(decompress_tx(compressed)) == compressed
-    assert len(compressed) <= len(tx.to_bytes()) * 70 // 100
+    # Independently bound structure overhead for the one-input vector.
+    witness_size = len(tx.inputs[0].witness)
+    assert len(compressed) - witness_size <= (len(tx.to_bytes()) - witness_size) * 70 // 100
     assert compressed[COMPRESSED_OBJECT_HEADER_BYTES : COMPRESSED_OBJECT_HEADER_BYTES + 4] == (
         TEMPLATE_CODEC_MAGIC
     )
     assert compressed[COMPRESSED_OBJECT_HEADER_BYTES + 4] == TEMPLATE_RANGE_CODER_ADAPTIVE
+
+
+def test_template_codec_compression_ratio_with_repeated_signer() -> None:
+    unsigned = Transaction(
+        FORMAT_EPOCH,
+        SIG_TYPE_ML_DSA_65,
+        0,
+        0,
+        tuple(Input(_outpoint(i)) for i in range(10)),
+        _typical_pkh_tx().outputs,
+    )
+    inputs = tuple(
+        Input(
+            item.previous_outpoint,
+            witness=sign(unsigned.sighash(i, (20,) * 10), bytes(range(32))) + PUBLIC_KEY_1,
+        )
+        for i, item in enumerate(unsigned.inputs)
+    )
+    tx = Transaction(FORMAT_EPOCH, SIG_TYPE_ML_DSA_65, 0, 0, inputs, unsigned.outputs)
+    compressed = compress_tx(tx)
+    assert len(compressed) <= len(tx.to_bytes()) * 70 // 100
+    assert decompress_tx(compressed) == tx
 
 
 def test_template_codec_preserves_nonzero_locks_and_non_pkh_templates() -> None:
@@ -74,7 +108,7 @@ def test_template_codec_preserves_nonzero_locks_and_non_pkh_templates() -> None:
     hashlock_payload = hash_bytes(b"preimage") + multisig_payload
     tx = Transaction(
         version=FORMAT_EPOCH,
-        sig_type=0,
+        sig_type=SIG_TYPE_ML_DSA_65,
         locktime_ms=10,
         lockheight=11,
         inputs=(Input(_outpoint(1), witness=b"raw witness"),),
@@ -92,7 +126,7 @@ def test_template_codec_preserves_hashlock_over_pkh_and_multisig() -> None:
     for inner_payload in (PKH_1, multisig_payload):
         tx = Transaction(
             version=FORMAT_EPOCH,
-            sig_type=0,
+            sig_type=SIG_TYPE_ML_DSA_65,
             locktime_ms=0,
             lockheight=0,
             inputs=(Input(_outpoint(2), witness=b"raw witness"),),
@@ -172,7 +206,7 @@ def test_template_codec_rejects_noncanonical_direct_signer_hash_output() -> None
 
 
 def test_template_codec_wraps_transaction_construction_errors() -> None:
-    compressed = compress_tx(_typical_pkh_tx())
+    compressed = compress_tx(Transaction.coinbase(_typical_pkh_tx().outputs))
     zero_amount_payload = b"".join(
         (
             b"\x00",
@@ -220,16 +254,22 @@ def _template_payload_from_object(compressed: bytes) -> bytes:
         body[payload_len_offset : payload_len_offset + 4],
         "little",
     )
-    return template_codec._range_decode(body[payload_len_offset + 4 :], payload_len)
+    start = payload_len_offset + 8
+    size = int.from_bytes(body[start - 4 : start], "little")
+    return template_codec._range_decode(body[start : start + size], payload_len)
 
 
 def _object_with_template_payload(original: bytes, template_payload: bytes) -> bytes:
+    coded = template_codec._range_encode(template_payload)
+    witness_start = 23 + int.from_bytes(original[19:23], "little")
     body = b"".join(
         (
             TEMPLATE_CODEC_MAGIC,
             bytes((TEMPLATE_RANGE_CODER_ADAPTIVE,)),
             len(template_payload).to_bytes(4, "little"),
-            template_codec._range_encode(template_payload),
+            len(coded).to_bytes(4, "little"),
+            coded,
+            original[witness_start:],
         )
     )
     return _object_with_body(original, body)

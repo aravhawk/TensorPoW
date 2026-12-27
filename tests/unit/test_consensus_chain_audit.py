@@ -67,7 +67,7 @@ from tensorpow.consensus.shard_policy import (
     next_shard_policy_state,
 )
 from tensorpow.crypto.hash import DOMAIN_SHARD_TREE, domain_hash
-from tensorpow.crypto.signatures import SIG_TYPE_ED25519_BIT
+from tensorpow.crypto.signatures import SIG_TYPE_ML_DSA_65_BIT
 from tensorpow.genesis import (
     GENESIS_CHAIN_ID_MAINNET,
     GENESIS_CHAIN_ID_TESTNET,
@@ -91,7 +91,7 @@ def _h(index: int) -> bytes:
 def _fruit_header(**overrides: object) -> FruitHeader:
     fields: dict[str, object] = {
         "version": FORMAT_EPOCH,
-        "sig_type_supported": SIG_TYPE_ED25519_BIT,
+        "sig_type_supported": SIG_TYPE_ML_DSA_65_BIT,
         "parent_selected": _h(1),
         "parent_bitmap": b"",
         "latest_anchor": _h(2),

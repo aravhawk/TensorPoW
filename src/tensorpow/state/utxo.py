@@ -18,6 +18,9 @@ from tensorpow.crypto.hash import (
     MERKLE_DEPTH_BITS,
     domain_hash,
 )
+from tensorpow.crypto.signatures import ML_DSA_65_PUBLIC_KEY_BYTES
+from tensorpow.limits import BASE_FIELD_BYTES, MULTISIG_MAX_KEYS
+from tensorpow.limits import TX_OUTPUT_PAYLOAD_MAX_BYTES as TX_OUTPUT_PAYLOAD_MAX_BYTES
 
 U16_BYTES: Final[int] = 2
 U32_BYTES: Final[int] = 4
@@ -28,7 +31,7 @@ U64_MAX: Final[int] = 0xFFFFFFFFFFFFFFFF
 
 OUTPOINT_BYTES: Final[int] = HASH_LEN_BYTES + U32_BYTES
 MAX_SUPPLY_MATOMS: Final[int] = 2_100_000_000_000_000
-TX_OUTPUT_PAYLOAD_MAX_BYTES: Final[int] = 2048
+
 
 TEMPLATE_PKH: Final[int] = 0
 TEMPLATE_MULTISIG: Final[int] = 1
@@ -36,6 +39,29 @@ TEMPLATE_HASHLOCK: Final[int] = 2
 ACTIVE_TEMPLATES: Final[frozenset[int]] = frozenset(
     (TEMPLATE_PKH, TEMPLATE_MULTISIG, TEMPLATE_HASHLOCK)
 )
+
+
+def parse_multisig_payload(payload: bytes) -> tuple[int, tuple[bytes, ...]]:
+    """Validate and split the shared threshold/key list in outputs and UTXOs."""
+    if len(payload) < 2:
+        raise ValueError("multisig template payload is truncated")
+    threshold = payload[0]
+    pubkey_count = payload[1]
+    if not 1 <= pubkey_count <= MULTISIG_MAX_KEYS:
+        raise ValueError("multisig template pubkey_count outside range")
+    if not 1 <= threshold <= pubkey_count:
+        raise ValueError("multisig template threshold outside range")
+    expected_len = 2 + pubkey_count * ML_DSA_65_PUBLIC_KEY_BYTES
+    if len(payload) != expected_len:
+        raise ValueError("multisig template payload length mismatch")
+    public_keys = tuple(
+        payload[offset : offset + ML_DSA_65_PUBLIC_KEY_BYTES]
+        for offset in range(2, len(payload), ML_DSA_65_PUBLIC_KEY_BYTES)
+    )
+    if len(set(public_keys)) != len(public_keys):
+        raise ValueError("multisig template public keys must be distinct")
+    return threshold, public_keys
+
 
 UTXO_FIXED_BYTES: Final[int] = (
     OUTPOINT_BYTES + U64_BYTES + U16_BYTES + HASH_LEN_BYTES + U64_BYTES + U64_BYTES + U16_BYTES
@@ -109,6 +135,11 @@ class UTXO:
         _require_bytes("payload", self.payload)
         if len(self.payload) > TX_OUTPUT_PAYLOAD_MAX_BYTES:
             raise ValueError(f"payload must be <= {TX_OUTPUT_PAYLOAD_MAX_BYTES} bytes")
+        if len(self.payload) > BASE_FIELD_BYTES:
+            if self.template_id == TEMPLATE_PKH:
+                raise ValueError("PKH payload exceeds base limit")
+            offset = HASH_LEN_BYTES if self.template_id == TEMPLATE_HASHLOCK else 0
+            parse_multisig_payload(self.payload[offset:])
 
     @classmethod
     def from_bytes(cls, data: bytes, *, expected_outpoint_key: bytes | None = None) -> UTXO:
