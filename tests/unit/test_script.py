@@ -119,6 +119,17 @@ def test_script_vm_executes_core_opcodes_and_lock_checks() -> None:
         check_locks(locktime_ms=0, lockheight=10, current_time_ms=100, current_height=9)
 
 
+@pytest.mark.determinism
+@pytest.mark.parametrize(("size", "valid"), [(520, True), (1952, False), (3309, False)])
+def test_hashlock_preimage_limit_excludes_ml_dsa_stack_widths(size: int, valid: bool) -> None:
+    preimage = bytes(size)
+    context = ScriptContext(message=MESSAGE)
+    script = encode_push(hash_bytes(preimage)) + bytes((OP_HASHLOCK,))
+
+    assert verify_script(script, context, initial_stack=(preimage,)) is valid
+    assert verify_script(encode_push(preimage) + script, context) is valid
+
+
 def test_script_vm_requires_canonical_boolean_values() -> None:
     context = ScriptContext(message=MESSAGE)
 

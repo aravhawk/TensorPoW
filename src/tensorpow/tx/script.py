@@ -106,6 +106,8 @@ def execute_script(
             preimage = _pop(stack, "OP_HASHLOCK")
             if len(expected_hash) != HASH_LEN_BYTES:
                 raise ScriptError("hashlock expected hash must be 32 bytes")
+            if len(preimage) > HASHLOCK_MAX_PREIMAGE_BYTES:
+                raise ScriptError("hashlock preimage exceeds max size")
             _push_bool(stack, hash_bytes(preimage) == expected_hash)
         elif opcode == OP_CHECKLOCKTIME:
             required = _decode_lock(_pop(stack, "OP_CHECKLOCKTIME"), "locktime_ms")
@@ -276,7 +278,7 @@ def _verify_hashlock(payload: bytes, witness: bytes, message: bytes, sig_type: i
     if len(witness) < U16_BYTES:
         return False
     preimage_len = int.from_bytes(witness[:U16_BYTES], "little")
-    if preimage_len > SCRIPT_MAX_ELEMENT_BYTES:
+    if preimage_len > HASHLOCK_MAX_PREIMAGE_BYTES:
         return False
     preimage_end = U16_BYTES + preimage_len
     if preimage_end > len(witness):
