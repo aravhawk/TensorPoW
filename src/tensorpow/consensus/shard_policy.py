@@ -174,11 +174,14 @@ def next_shard_policy_state(
                 working.fee_floors.get(left, FEE_FLOOR_MIN_MATOMS_PER_KB),
                 working.fee_floors.get(right, FEE_FLOOR_MIN_MATOMS_PER_KB),
             )
-            merged = sorted(
-                (*working.fee_windows.get(left, ()), *working.fee_windows.get(right, ())),
-                key=lambda sample: sample.sequence,
-            )
-            window = _fee_window(merged)
+            # Both children inherit the same pre-split samples. Count each
+            # confirmation once before trimming the merged window.
+            by_sequence = {
+                sample.sequence: sample
+                for child in (left, right)
+                for sample in working.fee_windows.get(child, ())
+            }
+            window = _fee_window(by_sequence[seq] for seq in sorted(by_sequence))
             history = _utilization_window()
         next_floors[leaf] = next_fee_floor(previous, window)
         next_windows[leaf] = _fee_window(window)

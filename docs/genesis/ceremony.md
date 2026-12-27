@@ -3,6 +3,10 @@
 Mainnet genesis is a public ceremony, not a dry-run artifact. Run it only after
 the public-testnet gate in `docs/testnet/operator.md` is satisfied.
 
+Run examples from the repository root with the
+[locked environment](../../README.md#verification) activated. Adjust the
+example paths under `data/` to match your local files.
+
 ## Required Inputs
 
 - `GENESIS_CHAIN_ID_MAINNET`: `tensorpow-mainnet`
@@ -29,7 +33,7 @@ is supplied by environment variable so it is not written into shell history:
 
 ```bash
 export TENSORPOW_FOUNDER_KEYSTORE_PASSWORD='use-a-hardware-backed-secret'
-/opt/anaconda3/bin/python scripts/genesis_ceremony.py \
+python scripts/genesis_ceremony.py \
   --whitepaper-hash "$(awk '{print $3}' docs/whitepaper/tensorpow.pdf.blake3)" \
   --ceremony-start-ms "$CEREMONY_START_MS" \
   --bitcoin-block-hash "$BITCOIN_BLOCK_HASH" \
@@ -48,7 +52,7 @@ export TENSORPOW_FOUNDER_KEYSTORE_PASSWORD='use-a-hardware-backed-secret'
   --ethereum-finalized-at-ms "$ETHEREUM_FINALIZED_AT_MS" \
   --ethereum-source-content-blake3 "$ETHEREUM_SOURCE_CONTENT_BLAKE3" \
   --ethereum-source-url "$ETHEREUM_SOURCE_URL" \
-  --founder-keystore ~/tensorpow/data/founder-mainnet-keystore.json \
+  --founder-keystore data/founder-mainnet-keystore.json \
   --out docs/genesis/mainnet-genesis.json
 ```
 
@@ -105,7 +109,7 @@ print(artifact.header_hash.hex())
 After publication and the first mined fruit, validate the launch gate evidence:
 
 ```bash
-/opt/anaconda3/bin/python scripts/launch_gates.py genesis-publication \
+python scripts/launch_gates.py genesis-publication \
   --ceremony docs/genesis/mainnet-genesis.json \
   --evidence docs/genesis/publication-evidence.json \
   --testnet-genesis docs/testnet/testnet-genesis.json \

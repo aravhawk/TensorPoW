@@ -118,6 +118,18 @@ def test_topology_codec_rejects_noncanonical_raw_when_factorization_wins() -> No
         decompress_anchor_topology(_raw_object(commitments))
 
 
+@pytest.mark.determinism
+def test_topology_decoder_reports_duplicate_commitments_as_codec_error() -> None:
+    commitment = hash_bytes(b"parent")
+    with pytest.raises(TopologyCodecError, match="duplicate"):
+        decompress_anchor_topology(_raw_object((commitment, commitment)))
+
+
+def test_topology_decoder_reports_oversized_object_as_codec_error() -> None:
+    with pytest.raises(TopologyCodecError, match="max length"):
+        decompress_anchor_topology(bytes(topology_module.MAX_TOPOLOGY_COMPRESSED_BYTES + 1))
+
+
 def _affine_commitments(count: int) -> tuple[bytes, ...]:
     base = bytes((17 + (column * 7)) & 0xFF for column in range(HASH_LEN_BYTES))
     slope = bytes((3 + (column * 5)) & 0xFF for column in range(HASH_LEN_BYTES))

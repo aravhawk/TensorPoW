@@ -129,6 +129,29 @@ def test_build_request_and_apply_utxo_diff_round_trip() -> None:
     assert not local_set.contains(_outpoint(5))
 
 
+@pytest.mark.determinism
+def test_compact_diff_round_trips_when_distinct_changes_share_all_cells() -> None:
+    # Removing 35 and adding 36 both use cells 2, 5 and 6. No cell has count one.
+    local = _set((1, 2, 35))
+    target = _set((1, 2, 36))
+    root = target.merkle_root()
+    diff = request_utxo_diff(
+        local.merkle_root(), _Peer(local, target), trusted_target_root=root, max_entries=2
+    )
+
+    assert diff == build_utxo_diff(local, _set((36, 2, 1)), max_entries=2)
+    result = apply_utxo_diff(local, diff, trusted_target_root=root, max_entries=2)
+    assert result.utxos() == target.utxos()
+    assert local.utxos() == _set((1, 2, 35)).utxos()
+
+    # Even with no peelable cell, each stored count must match the records.
+    payload = bytearray(diff[:-HASH_LEN_BYTES])
+    payload[sync.UTXO_DIFF_HEADER_BYTES + 2 * sync.UTXO_IBLT_CELL_BYTES] += 1
+    changed = bytes(payload) + sync._diff_checksum(bytes(payload))
+    with pytest.raises(UTXOReconciliationError, match="IBLT"):
+        apply_utxo_diff(local, changed, trusted_target_root=root)
+
+
 def test_apply_utxo_diff_rejects_base_and_target_root_mismatches() -> None:
     local_set = _set((10, 11, 12))
     target_set = _set((10, 12, 13))

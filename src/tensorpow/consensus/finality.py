@@ -35,16 +35,13 @@ def blue_depth(dag: BlockDAG, fruit_hash: FruitHash, tip: FruitHash, k: int) -> 
     if not dag.has_block(fruit_hash):
         raise KeyError("fruit_hash is unknown")
 
-    reachable = set(dag.ancestors(tip))
-    reachable.add(tip)
-    if fruit_hash not in reachable:
+    if fruit_hash != tip and fruit_hash not in dag.ancestors(tip):
         return 0
 
-    metadata = dag.ghostdag_metadata(k)
-    tip_data = metadata[tip]
+    tip_data = dag.ghostdag_data(tip, k)
     if fruit_hash not in tip_data.blues:
         return 0
-    return max(0, tip_data.blue_score - metadata[fruit_hash].blue_score)
+    return max(0, tip_data.blue_score - dag.ghostdag_data(fruit_hash, k).blue_score)
 
 
 def anchor_depth(covering_anchor_height: int | None, tip_anchor_height: int) -> int:

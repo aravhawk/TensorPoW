@@ -458,9 +458,10 @@ def _build_iblt(change_keys: tuple[bytes, ...], *, cell_count: int) -> tuple[_IB
 
 
 def _validate_iblt_sketch(cells: tuple[_IBLTCell, ...], decoded: _DecodedUTXODiff) -> None:
-    expected_keys = tuple(sorted(_change_keys(decoded.removals, decoded.additions)))
-    peeled = _peel_iblt(cells)
-    if peeled is None or peeled != expected_keys:
+    # The diff carries every record, so we can compare the exact canonical sketch
+    # even when overlapping positions leave no singleton cell to peel.
+    keys = _change_keys(decoded.removals, decoded.additions)
+    if cells != _build_iblt(keys, cell_count=len(cells)):
         raise UTXOReconciliationError("UTXO diff IBLT sketch does not match records")
 
 

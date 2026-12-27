@@ -375,12 +375,13 @@ class TensorPowNode:
         self.store = RocksDBStore(config.data_dir / "rocksdb")
         try:
             _require_consensus_rules_version(self.store)
-        except Exception:
+            self.shard_tree = self.store.get_shard_tree() or ShardTree()
+            self.utxo_set = UTXOSet(self.store.utxos())
+            self.mempool = self._rebuild_mempool(self.store.mempool_txs())
+            self._ensure_kind_index()
+        except BaseException:
             self.store.close()
             raise
-        self.shard_tree = self.store.get_shard_tree() or ShardTree()
-        self.utxo_set = UTXOSet(self.store.utxos())
-        self.mempool = self._rebuild_mempool(self.store.mempool_txs())
         self.network_node: LibP2PNode | None = None
         self._fruit_dag_cache: BlockDAG | None = None
         self._branch_state_cache: OrderedDict[bytes, _AnchorBranchState] = OrderedDict()
@@ -388,7 +389,6 @@ class TensorPowNode:
         self._pending_by_fruit: dict[bytes, set[bytes]] = {}
         self._pending_anchor_bytes = 0
         self._pending_sequence = 0
-        self._ensure_kind_index()
         self._running = False
         self._stop_event = asyncio.Event()
 
@@ -1779,19 +1779,6 @@ class TensorPowNode:
             for key, _value in self.store.items_with_prefix(COLUMN_DAG, FRUIT_KIND_PREFIX)
         )
 
-    def _best_fruit_tip(self, dag: BlockDAG) -> bytes | None:
-        if len(dag) == 0:
-            return None
-        metadata = dag.ghostdag_metadata(self._ghostdag_k())
-        return sorted(
-            metadata,
-            key=lambda fruit_hash: (
-                -metadata[fruit_hash].blue_score,
-                -dag.get_block(fruit_hash).timestamp_ms,
-                fruit_hash,
-            ),
-        )[0]
-
     def _fruit_parents_for_dag(self, fruit: Fruit) -> tuple[bytes, ...] | None:
         latest_anchor = self._load_anchor(fruit.header.latest_anchor)
         if latest_anchor is None:
@@ -2054,17 +2041,9 @@ class TensorPowNode:
             dag = self._fruit_dag()
             if dag is None or not dag.has_block(block_hash):
                 return _finality_result(block_hash, seen=True)
-            tip = self._best_fruit_tip(dag)
-            blue_depth_value = (
-                0
-                if tip is None
-                else blue_depth(
-                    dag,
-                    block_hash,
-                    tip,
-                    self._ghostdag_k(),
-                )
-            )
+            k = self._ghostdag_k()
+            tip = dag.best_tip(k)
+            blue_depth_value = 0 if tip is None else blue_depth(dag, block_hash, tip, k)
             covering_height = _decode_optional_u64(
                 self.store.get(COLUMN_DAG, _fruit_coinbase_claimed_key(block_hash))
             )

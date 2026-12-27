@@ -198,6 +198,32 @@ def decode_payload(chunks: Sequence[TurbineChunk]) -> bytes:
     if len(chunk_tuple) < first.data_shard_count:
         raise ValueError("not enough chunks to recover payload")
 
+    # Systematic encoding leaves the data shards intact, even when parity is lost.
+    data_chunks = chunk_tuple[: first.data_shard_count]
+    if all(chunk.index == index for index, chunk in enumerate(data_chunks)):
+        padded = b"".join(chunk.data for chunk in data_chunks)
+        payload = padded[: first.payload_length]
+        if len(chunk_tuple) == first.data_shard_count:
+            # Without parity, zero padding is the only redundancy to check.
+            if any(padded[first.payload_length :]):
+                raise ValueError("chunk data does not match recovered payload")
+            return payload
+    else:
+        payload = _recover_payload(chunk_tuple)
+
+    canonical_chunks = encode_payload(
+        payload,
+        data_shard_count=first.data_shard_count,
+        parity_shard_count=first.parity_shard_count,
+    )
+    for chunk in chunk_tuple:
+        if canonical_chunks[chunk.index].data != chunk.data:
+            raise ValueError("chunk data does not match recovered payload")
+    return payload
+
+
+def _recover_payload(chunk_tuple: tuple[TurbineChunk, ...]) -> bytes:
+    first = chunk_tuple[0]
     present = {chunk.index: chunk for chunk in chunk_tuple}
     missing_indexes = tuple(index for index in range(first.total_shards) if index not in present)
     if len(missing_indexes) > first.parity_shard_count:
@@ -222,16 +248,7 @@ def decode_payload(chunks: Sequence[TurbineChunk]) -> bytes:
         for shard_index, symbol in enumerate(decoded_symbols):
             recovered_data[shard_index][offset] = symbol
 
-    payload = b"".join(bytes(shard) for shard in recovered_data)[: first.payload_length]
-    canonical_chunks = encode_payload(
-        payload,
-        data_shard_count=first.data_shard_count,
-        parity_shard_count=first.parity_shard_count,
-    )
-    for chunk in chunk_tuple:
-        if canonical_chunks[chunk.index].data != chunk.data:
-            raise ValueError("chunk data does not match recovered payload")
-    return payload
+    return b"".join(bytes(shard) for shard in recovered_data)[: first.payload_length]
 
 
 def derive_relay_tree(

@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from functools import cache
 from typing import Final
 
-from reedsolo import RSCodec  # type: ignore[import-untyped]
+from reedsolo import RSCodec, gf_mult_noLUT  # type: ignore[import-untyped]
 
 from tensorpow.chain.merkle import require_hash
 from tensorpow.crypto.hash import (
@@ -772,45 +772,53 @@ def _rs_extend_matrix(data_rows: tuple[tuple[bytes, ...], ...]) -> tuple[tuple[b
 def _rs_extend_row(row_cells: tuple[bytes, ...], data_side: int) -> tuple[bytes, ...]:
     if len(row_cells) != data_side:
         raise ValueError("row length must match data_side")
-    extended_side = data_side * DAS_RS_EXTENSION_FACTOR
-    extended_cells = [bytearray(DAS_CELL_BYTES) for _ in range(extended_side)]
-    for byte_index in range(DAS_CELL_BYTES):
-        symbols = tuple(cell[byte_index] for cell in row_cells)
-        encoded = _rs_encode_symbols(symbols, data_side)
-        for column, symbol in enumerate(encoded):
-            extended_cells[column][byte_index] = symbol
-    return tuple(bytes(cell) for cell in extended_cells)
+    return row_cells + _rs_parity(row_cells, data_side)
 
 
-def _rs_encode_symbols(symbols: Sequence[int], data_side: int) -> tuple[int, ...]:
-    _require_rs_data_symbols(symbols, data_side)
-    encoded = bytes(_rs_codec(data_side).encode(bytes(symbols)))
-    expected_len = data_side * DAS_RS_EXTENSION_FACTOR
-    if len(encoded) != expected_len:
-        raise RuntimeError("Reed-Solomon codec returned unexpected codeword length")
-    return tuple(encoded)
+@cache
+def _rs_parity_coefficients(data_side: int) -> tuple[bytes, ...]:
+    """Each encoded unit vector gives one input cell's contribution to parity."""
+
+    codec = _rs_codec(data_side)
+    coefficients = []
+    for index in range(data_side):
+        unit = bytearray(data_side)
+        unit[index] = 1
+        encoded = codec.encode(unit)
+        if len(encoded) != data_side * DAS_RS_EXTENSION_FACTOR:
+            raise RuntimeError("Reed-Solomon codec returned unexpected codeword length")
+        coefficients.append(bytes(encoded[data_side:]))
+    return tuple(coefficients)
+
+
+@cache
+def _rs_scale_table(coefficient: int) -> bytes:
+    # Use the DAS polynomial explicitly, independent of reedsolo's active field tables.
+    return bytes(
+        gf_mult_noLUT(symbol, coefficient, prim=DAS_RS_PRIMITIVE_POLY) for symbol in range(256)
+    )
+
+
+def _rs_parity(data: Sequence[bytes], data_side: int) -> tuple[bytes, ...]:
+    # RS is linear. Translate all byte positions in a cell at once, then XOR
+    # the packed cells (field addition has no carries between byte positions).
+    parity = [0] * data_side
+    for cell, coefficients in zip(data, _rs_parity_coefficients(data_side), strict=True):
+        for index, coefficient in enumerate(coefficients):
+            scaled = cell.translate(_rs_scale_table(coefficient))
+            parity[index] ^= int.from_bytes(scaled, "little")
+    return tuple(value.to_bytes(DAS_CELL_BYTES, "little") for value in parity)
 
 
 def _is_valid_rs_codeword(cells: Sequence[bytes], data_side: int) -> bool:
-    expected_len = data_side * DAS_RS_EXTENSION_FACTOR
-    if len(cells) != expected_len:
+    if len(cells) != data_side * DAS_RS_EXTENSION_FACTOR:
         return False
     try:
         for cell in cells:
             _require_cell("cell", cell)
-        for byte_index in range(DAS_CELL_BYTES):
-            symbols = tuple(cell[byte_index] for cell in cells)
-            if not _rs_check_symbols(symbols, data_side):
-                return False
+        return _rs_parity(cells[:data_side], data_side) == tuple(cells[data_side:])
     except (TypeError, ValueError):
         return False
-    return True
-
-
-def _rs_check_symbols(symbols: Sequence[int], data_side: int) -> bool:
-    _require_rs_codeword_symbols(symbols, data_side)
-    checks = _rs_codec(data_side).check(bytes(symbols))
-    return tuple(checks) == (True,)
 
 
 @cache
@@ -868,30 +876,6 @@ def _ceil_div(numerator: int, denominator: int) -> int:
     _require_nonnegative_int("numerator", numerator)
     _require_positive_u32("denominator", denominator)
     return (numerator + denominator - 1) // denominator
-
-
-def _require_rs_data_symbols(symbols: Sequence[int], data_side: int) -> None:
-    _require_positive_u32("data_side", data_side)
-    if len(symbols) != data_side:
-        raise ValueError("Reed-Solomon data symbol count must match data_side")
-    _require_u8_symbols(symbols)
-
-
-def _require_rs_codeword_symbols(symbols: Sequence[int], data_side: int) -> None:
-    _require_positive_u32("data_side", data_side)
-    if len(symbols) != data_side * DAS_RS_EXTENSION_FACTOR:
-        raise ValueError("Reed-Solomon codeword length is invalid")
-    _require_u8_symbols(symbols)
-
-
-def _require_u8_symbols(symbols: Sequence[int]) -> None:
-    if not isinstance(symbols, Sequence):
-        raise TypeError("symbols must be a sequence")
-    for symbol in symbols:
-        if not isinstance(symbol, int) or isinstance(symbol, bool):
-            raise TypeError("Reed-Solomon symbols must be int")
-        if not 0 <= symbol <= 0xFF:
-            raise ValueError("Reed-Solomon symbols must fit in uint8")
 
 
 def _require_cell(name: str, value: bytes) -> bytes:

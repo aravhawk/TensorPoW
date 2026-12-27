@@ -64,7 +64,7 @@ def _build_parser() -> argparse.ArgumentParser:
     send.add_argument("--amount", type=int, required=True)
     send.add_argument("--fee", type=int, default=DEFAULT_SEND_FEE_MATOMS)
     send.add_argument("--change-address")
-    send.add_argument("--out", type=Path)
+    send.add_argument("--out", type=Path, help="write the signed transaction hex to a new file")
     send.set_defaults(handler=_cmd_send)
 
     import_ = subparsers.add_parser("import", allow_abbrev=False)
@@ -228,10 +228,11 @@ def _write_private_json(path: Path, payload: dict[str, object]) -> None:
 
 
 def _write_raw_tx(path: Path, raw_tx: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(raw_tx.hex() + "\n", encoding="utf-8")
     if Transaction.from_bytes(raw_tx).to_bytes() != raw_tx:
         raise WalletError("transaction serialization round trip failed")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("x", encoding="utf-8") as handle:
+        handle.write(raw_tx.hex() + "\n")
 
 
 def _print_json(payload: dict[str, object]) -> None:

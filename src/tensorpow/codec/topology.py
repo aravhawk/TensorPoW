@@ -71,15 +71,8 @@ def compress_anchor_topology(parent_candidate_hashes: tuple[bytes, ...]) -> byte
 
     commitments = _require_commitments(parent_candidate_hashes)
     raw = _serialize_commitments(commitments)
-    factor_body = _factor_affine_int8(commitments, raw)
-    if factor_body is None:
-        return _compressed_object(CODEC_RAW, raw, raw)
-
-    raw_object_len = COMPRESSED_OBJECT_HEADER_BYTES + len(raw)
-    factor_object_len = COMPRESSED_OBJECT_HEADER_BYTES + len(factor_body)
-    if factor_object_len >= raw_object_len:
-        return _compressed_object(CODEC_RAW, raw, raw)
-    return _compressed_object(CODEC_TOPOLOGY, raw, factor_body)
+    codec_id, body = _canonical_body(commitments, raw)
+    return _compressed_object(codec_id, raw, body)
 
 
 def decompress_anchor_topology(data: bytes) -> tuple[bytes, ...]:
@@ -110,25 +103,26 @@ def decompress_anchor_topology(data: bytes) -> tuple[bytes, ...]:
         raise TopologyCodecError("unsupported topology codec_id")
 
     commitments = _deserialize_commitments(raw)
-    if compress_anchor_topology(commitments) != data:
+    # The header lengths are already checked. Reuse the validated raw bytes.
+    if _canonical_body(commitments, raw) != (codec_id, compressed):
         raise TopologyCodecError("topology codec bytes are non-canonical")
     return commitments
 
 
-def _factor_affine_int8(commitments: tuple[bytes, ...], raw: bytes) -> bytes | None:
-    if len(commitments) < 2:
-        return None
+def _canonical_body(commitments: tuple[bytes, ...], raw: bytes) -> tuple[int, bytes]:
+    if len(raw) <= TOPOLOGY_FACTOR_BODY_BYTES:
+        return CODEC_RAW, raw
 
     base = commitments[0]
     slope = bytes(
         (commitments[1][column] - base[column]) & 0xFF for column in range(HASH_LEN_BYTES)
     )
-    for row_index, commitment in enumerate(commitments):
-        expected = _affine_row(base, slope, row_index)
-        if commitment != expected:
-            return None
+    # The first two rows define the base and slope.
+    for row_index in range(2, len(commitments)):
+        if commitments[row_index] != _affine_row(base, slope, row_index):
+            return CODEC_RAW, raw
 
-    return b"".join(
+    return CODEC_TOPOLOGY, b"".join(
         (
             TOPOLOGY_CODEC_MAGIC,
             bytes((TOPOLOGY_AFFINE_INT8,)),
@@ -200,9 +194,13 @@ def _deserialize_commitments(raw: bytes) -> tuple[bytes, ...]:
     expected_len = U32_BYTES + (count * HASH_LEN_BYTES)
     if len(raw) != expected_len:
         raise TopologyCodecError("topology raw length is invalid")
-    commitments = tuple(reader.bytes(HASH_LEN_BYTES) for _ in range(count))
-    reader.finish()
-    return _require_commitments(commitments)
+    # The exact length check guarantees every slice is a full hash.
+    commitments = tuple(
+        raw[offset : offset + HASH_LEN_BYTES]
+        for offset in range(U32_BYTES, expected_len, HASH_LEN_BYTES)
+    )
+    _require_unique(commitments)
+    return commitments
 
 
 def _compressed_object(codec_id: int, raw: bytes, compressed: bytes) -> bytes:
@@ -227,16 +225,20 @@ def _require_commitments(commitments: tuple[bytes, ...]) -> tuple[bytes, ...]:
     if len(commitments) > MAX_TOPOLOGY_COMMITMENTS:
         raise ValueError("too many topology commitments")
     checked = tuple(require_hash("topology_commitment", commitment) for commitment in commitments)
-    if len(set(checked)) != len(checked):
-        raise ValueError("duplicate topology commitments")
+    _require_unique(checked)
     return checked
+
+
+def _require_unique(commitments: tuple[bytes, ...]) -> None:
+    if len(set(commitments)) != len(commitments):
+        raise TopologyCodecError("duplicate topology commitments")
 
 
 def _require_bytes(name: str, value: bytes, *, max_len: int | None = None) -> None:
     if not isinstance(value, bytes):
         raise TypeError(f"{name} must be bytes")
     if max_len is not None and len(value) > max_len:
-        raise ValueError(f"{name} exceeds max length")
+        raise TopologyCodecError(f"{name} exceeds max length")
 
 
 def _require_uint(name: str, value: int, max_value: int) -> None:

@@ -15,6 +15,7 @@ import sys
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from hashlib import sha256
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -56,6 +57,10 @@ DNS_LABEL_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[
 
 class TestnetOpsError(ValueError):
     """Raised when public-testnet helper inputs are invalid."""
+
+
+class _RpcError(TestnetOpsError):
+    """The upstream node did not return a usable reply for this request."""
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -288,7 +293,7 @@ class FaucetState:
             rawtx = tx.to_bytes().hex()
             result = rpc_call(rpc_url, "sendrawtx", {"rawtx": rawtx})
             if result.get("txid") not in (None, tx_id):
-                raise TestnetOpsError("RPC returned a txid that does not match faucet spend")
+                raise _RpcError("RPC returned a txid that does not match faucet spend")
             accepted = result.get("accepted") is True
             if accepted:
                 self._remove_spent_utxos(tx)
@@ -311,6 +316,13 @@ class FaucetState:
         tmp_path = self.utxos_path.with_name(f"{self.utxos_path.name}.tmp")
         tmp_path.write_text(utxos_to_json(remaining) + "\n", encoding="utf-8")
         os.replace(tmp_path, self.utxos_path)
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class _Payout:
+    address: str
+    client_ip: str
+    reserved_at: float
 
 
 class FaucetLimiter:
@@ -340,9 +352,9 @@ class FaucetLimiter:
         self.max_tracked_keys = _positive_int("max_tracked_keys", max_tracked_keys)
         self._clock = clock
         self._lock = Lock()
-        self._address_until: OrderedDict[str, float] = OrderedDict()
-        self._ip_until: OrderedDict[str, float] = OrderedDict()
-        self._recent: list[float] = []
+        self._addresses: OrderedDict[str, _Payout] = OrderedDict()
+        self._clients: OrderedDict[str, _Payout] = OrderedDict()
+        self._recent: list[_Payout] = []
         self._post_tokens: OrderedDict[str, tuple[float, float]] = OrderedDict()
 
     def allow_post(self, client_ip: str) -> bool:
@@ -363,30 +375,61 @@ class FaucetLimiter:
     def reserve(self, *, address: str, client_ip: str) -> str | None:
         """Reserve one payout or return the reason it is refused."""
 
+        result = self.reserve_payout(address=address, client_ip=client_ip)
+        return result if isinstance(result, str) else None
+
+    def reserve_payout(self, *, address: str, client_ip: str) -> _Payout | str:
+        """Return a handle for rolling back this specific request, or a refusal."""
+
         with self._lock:
             now = self._clock()
-            if self._address_until.get(address, 0.0) > now:
+            previous = self._addresses.get(address)
+            if previous is not None and previous.reserved_at + self.address_cooldown_seconds > now:
                 return "address recently funded"
-            if self._ip_until.get(client_ip, 0.0) > now:
+            previous = self._clients.get(client_ip)
+            if previous is not None and previous.reserved_at + self.ip_cooldown_seconds > now:
                 return "client recently funded"
-            self._recent = [stamp for stamp in self._recent if stamp > now - 3600.0]
+            self._recent = [p for p in self._recent if p.reserved_at > now - 3600.0]
             if len(self._recent) >= self.max_dispenses_per_hour:
                 return "faucet hourly limit reached"
-            self._recent.append(now)
-            self._address_until[address] = now + self.address_cooldown_seconds
-            self._ip_until[client_ip] = now + self.ip_cooldown_seconds
-            self._trim(self._address_until)
-            self._trim(self._ip_until)
-            return None
+            payout = _Payout(address, client_ip, now)
+            self._recent.append(payout)
+            self._addresses[address] = payout
+            self._clients[client_ip] = payout
+            self._addresses.move_to_end(address)
+            self._clients.move_to_end(client_ip)
+            self._trim(self._addresses)
+            self._trim(self._clients)
+            return payout
 
     def release(self, *, address: str, client_ip: str) -> None:
-        """Undo a reservation whose payout was not accepted."""
+        """Undo the latest reservation for this address and client."""
 
         with self._lock:
-            self._address_until.pop(address, None)
-            self._ip_until.pop(client_ip, None)
-            if self._recent:
-                self._recent.pop()
+            # A cooldown may outlive the hourly window, or be evicted before it ends.
+            address_entry = self._addresses.get(address)
+            client_entry = self._clients.get(client_ip)
+            for payout in (address_entry, client_entry, *reversed(self._recent)):
+                if (
+                    payout is not None
+                    and payout.address == address
+                    and payout.client_ip == client_ip
+                ):
+                    break
+            else:
+                return
+        self.release_payout(payout)
+
+    def release_payout(self, payout: _Payout) -> None:
+        """Undo only this request, even if a cooldown expired while it was pending."""
+
+        with self._lock:
+            if self._addresses.get(payout.address) is payout:
+                del self._addresses[payout.address]
+            if self._clients.get(payout.client_ip) is payout:
+                del self._clients[payout.client_ip]
+            with contextlib.suppress(ValueError):
+                self._recent.remove(payout)
 
     def _trim(self, table: OrderedDict[str, Any]) -> None:
         while len(table) > self.max_tracked_keys:
@@ -559,35 +602,35 @@ class _TestnetHttpHandler(BaseHTTPRequestHandler):
             self._send_json({"chain_id": GENESIS_CHAIN_ID_TESTNET, "healthy": True})
             return
         if parsed.path == "/explorer/mempool":
-            self._send_json(rpc_call(server.rpc_url, "getmempool"))
+            self._proxy_rpc("getmempool")
             return
         if parsed.path == "/explorer/block":
             block_hash = parse_qs(parsed.query).get("hash", [""])[0]
             if not _is_canonical_hash_hex(block_hash):
                 self._send_json({"error": "invalid block hash"}, status=HTTPStatus.BAD_REQUEST)
                 return
-            self._send_json(rpc_call(server.rpc_url, "getblock", {"block_hash": block_hash}))
+            self._proxy_rpc("getblock", {"block_hash": block_hash})
             return
         if parsed.path == "/explorer/tx":
             tx_id = parse_qs(parsed.query).get("txid", [""])[0]
             if not _is_canonical_hash_hex(tx_id):
                 self._send_json({"error": "invalid txid"}, status=HTTPStatus.BAD_REQUEST)
                 return
-            self._send_json(rpc_call(server.rpc_url, "gettx", {"txid": tx_id}))
+            self._proxy_rpc("gettx", {"txid": tx_id})
             return
         if parsed.path == "/explorer/finality":
             block_hash = parse_qs(parsed.query).get("hash", [""])[0]
             if not _is_canonical_hash_hex(block_hash):
                 self._send_json({"error": "invalid block hash"}, status=HTTPStatus.BAD_REQUEST)
                 return
-            self._send_json(rpc_call(server.rpc_url, "getfinality", {"block_hash": block_hash}))
+            self._proxy_rpc("getfinality", {"block_hash": block_hash})
             return
         if parsed.path == "/explorer/utxos":
             address = parse_qs(parsed.query).get("address", [""])[0]
             if not validate_address(address):
                 self._send_json({"error": "invalid address"}, status=HTTPStatus.BAD_REQUEST)
                 return
-            self._send_json(rpc_call(server.rpc_url, "getutxos", {"address": address}))
+            self._proxy_rpc("getutxos", {"address": address})
             return
         self._send_json({"error": "not found"}, status=HTTPStatus.NOT_FOUND)
 
@@ -607,7 +650,7 @@ class _TestnetHttpHandler(BaseHTTPRequestHandler):
         address = body.get("address")
         rawtx = body.get("rawtx")
         if isinstance(rawtx, str):
-            self._send_json(rpc_call(server.rpc_url, "sendrawtx", {"rawtx": rawtx}))
+            self._proxy_rpc("sendrawtx", {"rawtx": rawtx})
             return
         if not isinstance(address, str) or not validate_address(address):
             self._send_json({"error": "invalid address"}, status=HTTPStatus.BAD_REQUEST)
@@ -622,21 +665,25 @@ class _TestnetHttpHandler(BaseHTTPRequestHandler):
                 if problem is not None:
                     self._send_json({"error": problem}, status=HTTPStatus.FORBIDDEN)
                     return
-            refusal = server.limiter.reserve(address=address, client_ip=client_ip)
-            if refusal is not None:
-                self._send_json({"error": refusal}, status=HTTPStatus.TOO_MANY_REQUESTS)
+            payout = server.limiter.reserve_payout(address=address, client_ip=client_ip)
+            if isinstance(payout, str):
+                self._send_json({"error": payout}, status=HTTPStatus.TOO_MANY_REQUESTS)
                 return
             try:
                 result = server.faucet_state.dispense(
                     recipient_address=address,
                     rpc_url=server.rpc_url,
                 )
-            except (OSError, ValueError, TestnetOpsError) as exc:
-                server.limiter.release(address=address, client_ip=client_ip)
+            except _RpcError:
+                server.limiter.release_payout(payout)
+                self._send_rpc_error()
+                return
+            except (OSError, ValueError) as exc:
+                server.limiter.release_payout(payout)
                 self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
                 return
             if result.get("accepted") is not True:
-                server.limiter.release(address=address, client_ip=client_ip)
+                server.limiter.release_payout(payout)
             self._send_json(result)
             return
         self._send_json(
@@ -647,6 +694,18 @@ class _TestnetHttpHandler(BaseHTTPRequestHandler):
                 "submit_rawtx_with": "rawtx",
             }
         )
+
+    def _proxy_rpc(self, method: str, params: Mapping[str, object] | None = None) -> None:
+        server = cast(TestnetHttpServer, self.server)
+        try:
+            result = rpc_call(server.rpc_url, method, params)
+        except _RpcError:
+            self._send_rpc_error()
+            return
+        self._send_json(result)
+
+    def _send_rpc_error(self) -> None:
+        self._send_json({"error": "RPC request failed"}, status=HTTPStatus.BAD_GATEWAY)
 
     def log_message(self, format_: str, *args: object) -> None:
         """Silence stdlib request logging for deterministic tests."""
@@ -721,15 +780,22 @@ def rpc_call(
         )
         response = connection.getresponse()
         payload = json.loads(response.read())
+    except (OSError, http.client.HTTPException, ValueError) as exc:
+        raise _RpcError("RPC request failed") from exc
     finally:
         connection.close()
     if response.status != HTTPStatus.OK:
-        raise TestnetOpsError(f"RPC status {response.status}")
-    if not isinstance(payload, dict) or "result" not in payload:
-        raise TestnetOpsError("RPC response did not contain result")
-    result = payload["result"]
+        raise _RpcError(f"RPC status {response.status}")
+    if (
+        not isinstance(payload, dict)
+        or payload.get("jsonrpc") != "2.0"
+        or payload.get("id") != method
+        or "error" in payload
+    ):
+        raise _RpcError("RPC response did not match request or returned an error")
+    result = payload.get("result")
     if not isinstance(result, dict):
-        raise TestnetOpsError("RPC result must be an object")
+        raise _RpcError("RPC result must be an object")
     return result
 
 

@@ -4,14 +4,18 @@ TensorPoW testnet uses chain id `tensorpow-testnet`. It exists to satisfy the
 pre-mainnet gate: at least 30 continuous days, at least 100 unique nodes, and
 public attempts of the adversarial scenarios documented under `docs/security/`.
 
+Run examples from the repository root with the
+[locked environment](../../README.md#verification) activated. Adjust the
+example paths under `data/` to match your local files.
+
 ## Bootstrap Node
 
 After building `docs/testnet/testnet-genesis.json`, generate a bootstrap
 configuration:
 
 ```bash
-/opt/anaconda3/bin/python scripts/testnet_ops.py bootstrap-config \
-  --data-dir ~/tensorpow/data/testnet-bootstrap \
+python scripts/testnet_ops.py bootstrap-config \
+  --data-dir data/testnet-bootstrap \
   --genesis docs/testnet/testnet-genesis.json \
   --listen-host 0.0.0.0 \
   --public-host bootstrap.tensorpow.org \
@@ -40,7 +44,7 @@ Build the public testnet genesis artifact with the same ceremony inputs as the
 mainnet rehearsal, but with `tensorpow-testnet` as the chain id:
 
 ```bash
-/opt/anaconda3/bin/python scripts/testnet_ops.py genesis \
+python scripts/testnet_ops.py genesis \
   --whitepaper-hash "$(awk '{print $3}' docs/whitepaper/tensorpow.pdf.blake3)" \
   --bitcoin-block-hash "$BITCOIN_BLOCK_HASH" \
   --ethereum-block-hash "$ETHEREUM_BLOCK_HASH" \
@@ -65,9 +69,9 @@ seed with `export --show-seed` after confirmation.
 
 ```bash
 read -rs TENSORPOW_TESTNET_FAUCET_PASSWORD && export TENSORPOW_TESTNET_FAUCET_PASSWORD
-/opt/anaconda3/bin/python scripts/testnet_ops.py faucet-tx \
-  --wallet ~/tensorpow/data/testnet-faucet.json \
-  --utxos ~/tensorpow/data/testnet-faucet-utxos.json \
+python scripts/testnet_ops.py faucet-tx \
+  --wallet data/testnet-faucet.json \
+  --utxos data/testnet-faucet-utxos.json \
   --to "$RECIPIENT_TSC_ADDRESS" \
   --amount 100000000 \
   --fee 1000
@@ -95,12 +99,12 @@ Run the local explorer/faucet HTTP facade against a node RPC endpoint:
 
 ```bash
 export TENSORPOW_TESTNET_FAUCET_PASSWORD='use-a-hardware-backed-secret'
-/opt/anaconda3/bin/python scripts/testnet_ops.py serve \
+python scripts/testnet_ops.py serve \
   --host 127.0.0.1 \
   --port 28380 \
   --rpc-url http://127.0.0.1:28332/rpc \
-  --faucet-wallet ~/tensorpow/data/testnet-faucet.json \
-  --faucet-utxos ~/tensorpow/data/testnet-faucet-utxos.json \
+  --faucet-wallet data/testnet-faucet.json \
+  --faucet-utxos data/testnet-faucet-utxos.json \
   --faucet-amount 100000000 \
   --faucet-fee 1000
 ```
@@ -123,7 +127,7 @@ Endpoints:
 Before mainnet genesis, publish one JSON evidence file and validate it locally:
 
 ```bash
-/opt/anaconda3/bin/python scripts/launch_gates.py testnet \
+python scripts/launch_gates.py testnet \
   --genesis docs/testnet/testnet-genesis.json \
   --evidence docs/testnet/public-testnet-evidence.json
 ```
@@ -166,10 +170,10 @@ and publication attestations can be signed with:
 
 ```bash
 export TENSORPOW_MONITOR_KEYSTORE_PASSWORD='use-a-hardware-backed-secret'
-/opt/anaconda3/bin/python scripts/launch_gates.py sign-evidence \
+python scripts/launch_gates.py sign-evidence \
   --domain testnet-log \
   --payload docs/testnet/monitor-log-payload.json \
-  --wallet ~/tensorpow/data/monitor-keystore.json \
+  --wallet data/monitor-keystore.json \
   --out docs/testnet/monitor-log-signed.json
 ```
 

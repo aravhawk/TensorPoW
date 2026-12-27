@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 
 import pytest
+from reedsolo import RSCodec
 
 import tensorpow.net.das as das_module
 from tensorpow.crypto.hash import hash_bytes
@@ -106,6 +107,25 @@ def test_das_reed_solomon_codec_pins_field_parameters(
         "generator": DAS_RS_GENERATOR,
         "c_exp": DAS_RS_FIELD_EXPONENT,
     }
+
+
+@pytest.mark.determinism
+def test_das_parity_matches_reedsolo_across_field_changes() -> None:
+    side = 5
+    row = tuple(bytes((i + j) % 256 for i in range(DAS_CELL_BYTES)) for j in range(side))
+    codec = das_module._rs_codec(side)
+    codewords = [codec.encode(bytes(symbols)) for symbols in zip(*row, strict=True)]
+    expected = tuple(bytes(cell) for cell in zip(*codewords, strict=True))
+    assert das_module._rs_extend_row(row, side) == expected
+
+    # Another codec can switch reedsolo's process-wide field tables between calls.
+    try:
+        RSCodec(2, prim=0x11B, generator=3).encode(b"other field")
+        assert das_module._is_valid_rs_codeword(expected, side)
+        damaged = expected[-1][:-1] + bytes([expected[-1][-1] ^ 1])
+        assert not das_module._is_valid_rs_codeword((*expected[:-1], damaged), side)
+    finally:
+        codec.encode(bytes(side))  # Restore the default field for other tests.
 
 
 def test_encode_payload_rejects_actual_das_side_limit() -> None:

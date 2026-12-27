@@ -94,22 +94,12 @@ def _add_data_dir(parser: argparse.ArgumentParser) -> None:
 
 def _cmd_init(args: argparse.Namespace) -> int:
     data_dir = Path(args.data_dir)
-    config_path = _config_path(data_dir)
-    if config_path.exists() and not args.overwrite:
-        raise FileExistsError("node config already exists")
-    data_dir.mkdir(parents=True, exist_ok=True)
-    _write_config(data_dir, network=args.network, listen=args.listen)
-    _write_peers(data_dir, ())
-    _write_status(
-        data_dir,
-        {
-            "listen": args.listen,
-            "network": args.network,
-            "pid": None,
-            "running": False,
-            "started_at_ms": None,
-        },
-    )
+    with _acquire_run_lock(data_dir):
+        if _config_path(data_dir).exists() and not args.overwrite:
+            raise FileExistsError("node config already exists")
+        _write_config(data_dir, network=args.network, listen=args.listen)
+        _write_peers(data_dir, ())
+        _write_stopped_status(data_dir)
     _print_json({"data_dir": str(data_dir), "initialized": True, "network": args.network})
     return 0
 
@@ -132,7 +122,7 @@ def _cmd_start(args: argparse.Namespace) -> int:
                 "tensorpow.cli.node",
                 "_serve",
                 "--data-dir",
-                str(data_dir),
+                str(data_dir.resolve()),
             ],
             stdin=subprocess.DEVNULL,
             stdout=log_file,
@@ -156,8 +146,8 @@ def _cmd_start(args: argparse.Namespace) -> int:
                 )
                 return 0
             raise NodeCliError("node process exited during startup")
-        pid = _read_pid(data_dir)
-        if pid == process.pid and _pid_is_running(pid):
+        pid = _running_pid_or_clear_stale(data_dir)
+        if pid == process.pid:
             _print_json(
                 {
                     "data_dir": str(data_dir),
@@ -168,7 +158,7 @@ def _cmd_start(args: argparse.Namespace) -> int:
                 }
             )
             return 0
-        if pid is not None and pid != process.pid and _pid_is_running(pid):
+        if pid is not None:
             process.terminate()
             with suppress(NodeCliError):
                 _wait_until_stopped(process.pid)
@@ -190,16 +180,18 @@ def _cmd_start(args: argparse.Namespace) -> int:
 def _cmd_stop(args: argparse.Namespace) -> int:
     data_dir = Path(args.data_dir)
     _load_config(data_dir)
-    pid = _read_pid(data_dir)
-    was_running = pid is not None and _is_our_node_process(data_dir, pid)
+    with _pid_file_lock(data_dir):
+        pid = _read_pid(data_dir)
+        was_running = pid is not None and _is_our_node_process(data_dir, pid)
+        if not was_running:
+            if _run_lock_held(data_dir):
+                raise NodeCliError("node is busy or its process could not be confirmed")
+            _remove_pid(data_dir)
+            _write_stopped_status(data_dir)
     if was_running and pid is not None:
         os.kill(pid, signal.SIGTERM)
         _wait_until_stopped(pid)
-    if pid is not None:
         _remove_pid_if_matches(data_dir, pid)
-    else:
-        _remove_pid(data_dir)
-    _write_stopped_status(data_dir)
     _print_json({"data_dir": str(data_dir), "running": False, "was_running": was_running})
     return 0
 
@@ -221,7 +213,6 @@ def _cmd_peers(args: argparse.Namespace) -> int:
 
 def _cmd_serve(args: argparse.Namespace) -> int:
     data_dir = Path(args.data_dir)
-    config = _load_config(data_dir)
     pid = os.getpid()
 
     stop_event = Event()
@@ -231,11 +222,8 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 
     signal.signal(signal.SIGTERM, _handle_signal)
     signal.signal(signal.SIGINT, _handle_signal)
-    run_lock = _acquire_run_lock(data_dir)
-    try:
-        return _serve_with_run_lock(data_dir, config, pid, stop_event)
-    finally:
-        run_lock.close()
+    with _acquire_run_lock(data_dir):
+        return _serve_with_run_lock(data_dir, _load_config(data_dir), pid, stop_event)
 
 
 def _serve_with_run_lock(
@@ -244,12 +232,11 @@ def _serve_with_run_lock(
     pid: int,
     stop_event: Event,
 ) -> int:
-    pid_acquired = False
-    _write_pid(data_dir, pid)
-    pid_acquired = True
-    _write_status(
+    _read_peers(data_dir)
+    _write_pid(
         data_dir,
-        {
+        pid,
+        status={
             "listen": config.listen,
             "network": config.network,
             "pid": pid,
@@ -257,14 +244,11 @@ def _serve_with_run_lock(
             "started_at_ms": int(time.time() * 1000),
         },
     )
-    _read_peers(data_dir)
     try:
         while not stop_event.wait(0.2):
             pass
     finally:
-        if pid_acquired:
-            _remove_pid_if_matches(data_dir, pid)
-            _write_stopped_status(data_dir)
+        _remove_pid_if_matches(data_dir, pid)
     return 0
 
 
@@ -274,13 +258,18 @@ class _NodeConfig:
     listen: str
 
 
+def _toml_string(value: str) -> str:
+    # TOML rejects JSON surrogate pairs and unescaped DEL.
+    return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
+
+
 def _write_config(data_dir: Path, *, network: str, listen: str) -> None:
     _require_nonempty_str("network", network)
     _require_nonempty_str("listen", listen)
     text = "\n".join(
         (
-            f"network = {json.dumps(network)}",
-            f"listen = {json.dumps(listen)}",
+            f"network = {_toml_string(network)}",
+            f"listen = {_toml_string(listen)}",
             "",
         )
     )
@@ -306,11 +295,12 @@ def _load_config(data_dir: Path) -> _NodeConfig:
 
 def _status_payload(data_dir: Path) -> dict[str, object]:
     config = _load_config(data_dir)
-    pid = _running_pid_or_clear_stale(data_dir)
-    running = pid is not None
-    if not running:
-        _write_stopped_status(data_dir)
-    status = _read_status(data_dir)
+    with _pid_file_lock(data_dir):
+        pid = _running_pid_locked(data_dir)
+        running = pid is not None
+        if not running:
+            _write_stopped_status(data_dir)
+        status = _read_status(data_dir)
     return {
         "data_dir": str(data_dir),
         "listen": config.listen,
@@ -401,13 +391,17 @@ def _pid_file_lock(data_dir: Path) -> Iterator[None]:
 
 def _running_pid_or_clear_stale(data_dir: Path) -> int | None:
     with _pid_file_lock(data_dir):
-        pid = _read_pid(data_dir)
-        if pid is None:
-            return None
-        if _pid_is_running(pid) and _run_lock_held(data_dir):
-            return pid
-        _remove_pid(data_dir)
+        return _running_pid_locked(data_dir)
+
+
+def _running_pid_locked(data_dir: Path) -> int | None:
+    pid = _read_pid(data_dir)
+    if pid is None:
         return None
+    if _pid_is_running(pid) and _run_lock_held(data_dir):
+        return pid
+    _remove_pid(data_dir)
+    return None
 
 
 def _acquire_run_lock(data_dir: Path) -> IO[bytes]:
@@ -445,7 +439,7 @@ def _is_our_node_process(data_dir: Path, pid: int) -> bool:
     return (
         "tensorpow.cli.node" in command_line
         and "_serve" in command_line
-        and str(data_dir) in command_line
+        and command_line.endswith(f"--data-dir {data_dir.resolve()}")
     )
 
 
@@ -453,7 +447,8 @@ def _process_command_line(pid: int) -> str | None:
     proc_cmdline = Path(f"/proc/{pid}/cmdline")
     if proc_cmdline.exists():
         with suppress(OSError):
-            return proc_cmdline.read_bytes().replace(b"\0", b" ").decode("utf-8", "replace")
+            argv = proc_cmdline.read_bytes().removesuffix(b"\0")
+            return argv.replace(b"\0", b" ").decode("utf-8", "replace")
     try:
         completed = subprocess.run(
             ["ps", "-o", "command=", "-p", str(pid)],
@@ -464,7 +459,7 @@ def _process_command_line(pid: int) -> str | None:
         )
     except (OSError, subprocess.SubprocessError):
         return None
-    output = completed.stdout.strip()
+    output = completed.stdout.rstrip("\n")
     return output or None
 
 
@@ -481,7 +476,8 @@ def _read_pid(data_dir: Path) -> int | None:
     return pid
 
 
-def _write_pid(data_dir: Path, pid: int) -> None:
+def _write_pid(data_dir: Path, pid: int, *, status: dict[str, object] | None = None) -> None:
+    """Publish readiness to PID readers only once the running status is written."""
     if pid <= 0:
         raise NodeCliError("node pid must be positive")
     with _pid_file_lock(data_dir):
@@ -494,6 +490,8 @@ def _write_pid(data_dir: Path, pid: int) -> None:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
         try:
             os.write(fd, f"{pid}\n".encode("ascii"))
+            if status is not None:
+                _write_status(data_dir, status)
         except OSError:
             with suppress(FileNotFoundError):
                 path.unlink()
@@ -512,6 +510,7 @@ def _remove_pid_if_matches(data_dir: Path, pid: int) -> None:
         current_pid = _read_pid(data_dir)
         if current_pid == pid:
             _remove_pid(data_dir)
+            _write_stopped_status(data_dir)
 
 
 def _pid_is_running(pid: int) -> bool:
