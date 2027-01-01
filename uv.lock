@@ -11,6 +11,7 @@ resolution-markers = [
 
 [manifest]
 constraints = [
+    { name = "aioquic", specifier = ">=1.11.0" },
     { name = "dnspython", specifier = ">=2.9.2" },
     { name = "zeroconf", specifier = ">=0.149.16" },
 ]
@@ -189,28 +190,16 @@ wheels = [
 
 [[package]]
 name = "aioquic"
-version = "1.9.2"
+version = "1.11.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "certifi" },
     { name = "cryptography" },
     { name = "pylsqpack" },
-    { name = "pyopenssl" },
-    { name = "service-identity" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/f7/8b/8527007b92a7dd5490fe707906328321788900034599831c2a58e10899b0/aioquic-1.9.2.tar.gz", hash = "sha256:badbe512bc69f45e52414159a050140eab0f7ba3f91aab228e55dfa42f409504", size = 292913, upload-time = "2026-11-24T13:15:59.782Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/1a/b3/6a1becff7a70360fb867162e94576806de3efc66059f72f7c963853e56c1/aioquic-1.11.0.tar.gz", hash = "sha256:4a7259bbd6e951a4ee95c43fcbacba152139891b2853054cfd67d344ca31fafb", size = 323641, upload-time = "2026-12-31T07:03:14.342Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/47/31/1f0ce819cb721b0f1716fcea3b6d81be0da2c41ea5575d67e4fa19c5aeda/aioquic-1.9.2-cp310-abi3-macosx_10_9_x86_64.whl", hash = "sha256:33a0392eb4346e84fd2144edacc25d8e9567dd5ebba9b82a3458df203efdc042", size = 135148, upload-time = "2026-11-24T13:15:44.172Z" },
-    { url = "https://files.pythonhosted.org/packages/8c/34/69e64d28dbce6b1c92457bb0fea6f77d1dd7fd083b17c226a35a794e3518/aioquic-1.9.2-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:ac319ea6d84a023dfe565b4119fa6eb47129693fb67e19dc5b441152db026605", size = 135612, upload-time = "2026-11-24T13:15:45.742Z" },
-    { url = "https://files.pythonhosted.org/packages/c8/70/667ca883e9d771d25e60e29cc325776358666c49c6c08ad7e043f03da3ff/aioquic-1.9.2-cp310-abi3-manylinux1_i686.manylinux_2_28_i686.manylinux_2_5_i686.whl", hash = "sha256:55241ece2e040015c36ecb78b018f14f3719fcfa81179e394609581b765e1ade", size = 142557, upload-time = "2026-11-24T13:15:46.996Z" },
-    { url = "https://files.pythonhosted.org/packages/ea/76/b43b65546df4cd704761f3e1fd31773ff09dd78389706652f84112fe8f12/aioquic-1.9.2-cp310-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:a0d333505cdaf1b8a2edc9b82ea4476e3182ee34ae87ee68d250e8d8d718b308", size = 145033, upload-time = "2026-11-24T13:15:48.514Z" },
-    { url = "https://files.pythonhosted.org/packages/b4/a7/8897bab1ac3c180187b34c7ff5cd350c027fe38a3b9fbccc21b6a9cbc433/aioquic-1.9.2-cp310-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:97569cd13011d7b0046bbc8baa20732fd5b6f6f2c5dbc8d622e9431661a44b40", size = 143603, upload-time = "2026-11-24T13:15:49.731Z" },
-    { url = "https://files.pythonhosted.org/packages/76/bf/408a4e2c4ccb4932505f6ac950b39cfc799132d5dc58387d3cd458b5c0b4/aioquic-1.9.2-cp310-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:fe18cda1b3af5ab7e892f144aee33838d3a347ffd445f71338c291394310749a", size = 144708, upload-time = "2026-11-24T13:15:51.221Z" },
-    { url = "https://files.pythonhosted.org/packages/a3/ee/bcac04e871311d28d566151c1672b473612013209d3cdd2c97b576d1460f/aioquic-1.9.2-cp310-abi3-musllinux_1_2_i686.whl", hash = "sha256:599cf3c4fcde8b5c78129f3712ce5659e5e7a49b48e270e5097aa43fb5fa570c", size = 143169, upload-time = "2026-11-24T13:15:52.466Z" },
-    { url = "https://files.pythonhosted.org/packages/57/a8/f9b7afb16710dfb946d64b57918865de51dd9bbbcf6033003027366f118c/aioquic-1.9.2-cp310-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:5b807a47a97d464df00896c889df3d5f07d8359c06d42ce8b5e3d0044897bcb0", size = 143852, upload-time = "2026-11-24T13:15:53.756Z" },
-    { url = "https://files.pythonhosted.org/packages/d1/0d/208799ad72df825347122b35bf65ab6c5f38e43ff77364413b950eef71d9/aioquic-1.9.2-cp310-abi3-win32.whl", hash = "sha256:068b01eb65905ccacf337b99488752de9793143c0f08588aa5e6aef39dcb1b1b", size = 137432, upload-time = "2026-11-24T13:15:55.12Z" },
-    { url = "https://files.pythonhosted.org/packages/52/4e/c876e80038d49a4a5c39aa465959ebefcaed045b3a9839d92f0debbb0508/aioquic-1.9.2-cp310-abi3-win_amd64.whl", hash = "sha256:acfb3141e1747f6f1ce6e9213a8c53cf318ef8b2068411aa60480bcf6f7ea9a9", size = 137957, upload-time = "2026-11-24T13:15:56.882Z" },
-    { url = "https://files.pythonhosted.org/packages/3c/af/d9436d3083b64eb1a0bae0589490add0d7d51d9b965576eb13c6572b1aa3/aioquic-1.9.2-cp310-abi3-win_arm64.whl", hash = "sha256:2036fe7e989df4da4ee132877072090436b405f933389b635ea22170cdf2bdf9", size = 137855, upload-time = "2026-11-24T13:15:58.306Z" },
+    { url = "https://files.pythonhosted.org/packages/96/c8/bf1591fc536aebdbe319fd8494d948c4c30fa444b889e54ba6475ea62ded/aioquic-1.11.0-py3-none-any.whl", hash = "sha256:0baef3cb517301879d01898764be73889b3fe8e60f12aba2491b920dccacd241", size = 138776, upload-time = "2026-12-31T07:03:12.533Z" },
 ]
 
 [[package]]
@@ -2760,27 +2749,6 @@ wheels = [
 ]
 
 [[package]]
-name = "pyasn1"
-version = "0.6.5"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/88/7e/3c0da41061a2021cac7cd524fd57092adbe5b515e8bf9005702e366802e2/pyasn1-0.6.5.tar.gz", hash = "sha256:6b11616a6bcf3a40e635f082bb232fa57b5e0dd7f517bd7ddd69ec3794508a47", size = 155152, upload-time = "2026-10-27T06:32:49.125Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/19/1f/3eefd5c84c35cae44549ce1c7f7e58f7945b34f5a6bce07a135438522073/pyasn1-0.6.5-py3-none-any.whl", hash = "sha256:4017b0fce125096b8573b39c989fdb1a4b19cf761e683398184550fea0e66587", size = 84807, upload-time = "2026-10-27T06:32:48.045Z" },
-]
-
-[[package]]
-name = "pyasn1-modules"
-version = "0.4.2"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "pyasn1" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/e9/e6/78ebbb10a8c8e4b61a59249394a4a594c1a7af95593dc933a349c8d00964/pyasn1_modules-0.4.2.tar.gz", hash = "sha256:677091de870a80aae844b1ca6134f54652fa2c8c5a52aa396440ac3106e941e6", size = 307892, upload-time = "2025-03-28T02:41:22.17Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/47/8d/d529b5d697919ba8c11ad626e835d4039be708a35b0d22de83a269a6682c/pyasn1_modules-0.4.2-py3-none-any.whl", hash = "sha256:29253a9207ce32b64c3ac6600edc75368f98473906e8fd1043bd6b5b1de2c14a", size = 181259, upload-time = "2025-03-28T02:41:19.028Z" },
-]
-
-[[package]]
 name = "pycparser"
 version = "3.0"
 source = { registry = "https://pypi.org/simple" }
@@ -3002,19 +2970,6 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/48/47/e761c254f410c023a469284a9bc210933e18588ca87706ae93002c05114c/pynacl-1.6.2-cp38-abi3-win32.whl", hash = "sha256:5811c72b473b2f38f7e2a3dc4f8642e3a3e9b5e7317266e4ced1fba85cae41aa", size = 227421, upload-time = "2026-01-01T17:32:33.076Z" },
     { url = "https://files.pythonhosted.org/packages/41/ad/334600e8cacc7d86587fe5f565480fde569dfb487389c8e1be56ac21d8ac/pynacl-1.6.2-cp38-abi3-win_amd64.whl", hash = "sha256:62985f233210dee6548c223301b6c25440852e13d59a8b81490203c3227c5ba0", size = 239754, upload-time = "2026-01-01T17:32:34.557Z" },
     { url = "https://files.pythonhosted.org/packages/29/7d/5945b5af29534641820d3bd7b00962abbbdfee84ec7e19f0d5b3175f9a31/pynacl-1.6.2-cp38-abi3-win_arm64.whl", hash = "sha256:834a43af110f743a754448463e8fd61259cd4ab5bbedcf70f9dabad1d28a394c", size = 184801, upload-time = "2026-01-01T17:32:36.309Z" },
-]
-
-[[package]]
-name = "pyopenssl"
-version = "26.5.1"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "cryptography" },
-    { name = "typing-extensions", marker = "python_full_version < '3.13'" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/ae/f8/288355ae9e0b7e21b600807009cc3494bc90234c643b75c400ec51e9060a/pyopenssl-26.5.1.tar.gz", hash = "sha256:390635a570ced549027a8cad18315b2a08c6c6fa06a71d6ad0cd3bb40bb1fcaa", size = 184229, upload-time = "2026-12-02T04:08:55.362Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/7b/8e/39d2bdd0bf6fb2c454cecacfeeb593f38e3f082d6516d41de72f10b05f37/pyopenssl-26.5.1-py3-none-any.whl", hash = "sha256:4bac4bdf7c4a8004318afbf6291b0a67da0ac5c83c70a277215cd7a846f5df1c", size = 56919, upload-time = "2026-12-02T04:08:53.863Z" },
 ]
 
 [[package]]
@@ -3254,21 +3209,6 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/68/99/0965ccbdb7243221b33c89b9a7a4fbe58b3097794eeef86bd38afd405b47/ruff-0.17.8-py3-none-win32.whl", hash = "sha256:50575bffb2dca4d030675804713f9530aa96d5051af66311d42e5d791c80fdbe", size = 10031236, upload-time = "2026-12-17T17:07:16.763Z" },
     { url = "https://files.pythonhosted.org/packages/78/5d/dea1523ad4c93242561f12253f1abf8007da8f065670190e1262fc6144a5/ruff-0.17.8-py3-none-win_amd64.whl", hash = "sha256:8113402adfdac5d658656755bc8c56f457d28a9396aa6668c97d14df7f6a46d2", size = 10492674, upload-time = "2026-12-17T17:07:19.532Z" },
     { url = "https://files.pythonhosted.org/packages/e8/96/70da578a24876784bc3f79f4b7a1fa1b62e223d5583df41edd8794b23929/ruff-0.17.8-py3-none-win_arm64.whl", hash = "sha256:905fbc444636ab1625d9344b7a73053224a1012d18341d589cdce69b8f924c04", size = 9975276, upload-time = "2026-12-17T17:07:22.226Z" },
-]
-
-[[package]]
-name = "service-identity"
-version = "24.2.0"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "attrs" },
-    { name = "cryptography" },
-    { name = "pyasn1" },
-    { name = "pyasn1-modules" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/07/a5/dfc752b979067947261dbbf2543470c58efe735c3c1301dd870ef27830ee/service_identity-24.2.0.tar.gz", hash = "sha256:b8683ba13f0d39c6cd5d625d2c5f65421d6d707b013b375c355751557cbe8e09", size = 39245, upload-time = "2024-10-26T07:21:57.736Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/08/2c/ca6dd598b384bc1ce581e24aaae0f2bed4ccac57749d5c3befbb5e742081/service_identity-24.2.0-py3-none-any.whl", hash = "sha256:6b047fbd8a84fd0bb0d55ebce4031e400562b9196e1e0d3e0fe2b8a59f6d4a85", size = 11364, upload-time = "2024-10-26T07:21:56.302Z" },
 ]
 
 [[package]]
