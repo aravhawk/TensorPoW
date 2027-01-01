@@ -190,19 +190,14 @@ notice is preserved in `NOTICE` and `LICENSES/MIT-Tensorcoin-2024.txt`.
 Apache 2.0 does not relicense that historic MIT-licensed material as
 exclusively owner-controlled. See `NOTICE` for licensing scope.
 
-### Daytona V2 H100 CI
+### Daytona H100 CI
 
-CI still attempts H100 verification. If Daytona raises `FeatureNotEnabledError`
-for `gpu_sandboxes` during launch, the job posts a skip notice and summary.
-A skipped run provides no CUDA determinism result. Other errors still fail CI.
+Only the GPU jobs and GPU snapshot setup use Daytona V0 at `https://app.daytona.io/api`
+with the existing `DAYTONA_API_KEY`. CPU and MPS run on GitHub runners.
+The H100 job requests spot capacity on every attempt, checks the allocation and
+device, runs CUDA determinism, and cleans up the sandbox. If spot capacity is
+unavailable, the job fails without falling back to on-demand GPUs.
 
-TODO: Remove `DAYTONA_ALLOW_GPU_SKIP` from both CI workflows and require H100
-verification again when Daytona V2 GPU sandboxes ship.
-
-The runner uses the existing repository secret `DAYTONA_API_KEY` and requests a
-single H100 from Daytona V2. `DAYTONA_GPU_SNAPSHOT` now selects a registered
-image name or ID. It defaults to `daytona-gpu`. For a custom name, set
-`DAYTONA_GPU_SNAPSHOT_IMAGE` to the source container image. The profile script
-checks the named image and can pull a missing custom image. V2 allocates the GPU
-at launch. The runner waits for startup, verifies the device, and deletes the
-sandbox on exit. A separate cleanup step finds leftovers by CI run and attempt.
+**TODO by January 7, 2027:** Move GPU setup, launch, and cleanup to V2 as soon
+as Daytona ships V2 GPU support. V0 retires for the personal account that day.
+The daily CI reminder warns from January 5, 2027 UTC. Remove it after migration.

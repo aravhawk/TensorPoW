@@ -143,8 +143,6 @@ jobs:
       - name: Run CUDA determinism in Daytona
         id: cuda
         env:
-          # TODO: Remove this exception and require H100 verification when V2 GPU ships.
-          DAYTONA_ALLOW_GPU_SKIP: "1"
           DAYTONA_API_KEY: ${{ secrets.DAYTONA_API_KEY }}
         # exec so Python is the step's entry process and receives the cancel SIGINT.
         run: exec python scripts/run_daytona_cuda_ci.py
