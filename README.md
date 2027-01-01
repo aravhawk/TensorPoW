@@ -192,6 +192,13 @@ exclusively owner-controlled. See `NOTICE` for licensing scope.
 
 ### Daytona V2 H100 CI
 
+CI still attempts H100 verification. If Daytona raises `FeatureNotEnabledError`
+for `gpu_sandboxes` during launch, the job posts a skip notice and summary.
+A skipped run provides no CUDA determinism result. Other errors still fail CI.
+
+TODO: Remove `DAYTONA_ALLOW_GPU_SKIP` from both CI workflows and require H100
+verification again when Daytona V2 GPU sandboxes ship.
+
 The runner uses the existing repository secret `DAYTONA_API_KEY` and requests a
 single H100 from Daytona V2. `DAYTONA_GPU_SNAPSHOT` now selects a registered
 image name or ID. It defaults to `daytona-gpu`. For a custom name, set

@@ -5,11 +5,12 @@ from __future__ import annotations
 import importlib.util
 import sys
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 import pytest
 from daytona.v2 import (
     BadRequestError,
+    FeatureNotEnabledError,
     ForbiddenError,
     NotFoundError,
     RateLimitError,
@@ -294,3 +295,44 @@ def test_v2_process_output_and_missing_exit_code() -> None:
     sandbox.exec.return_value.exit_code = None
     with pytest.raises(RuntimeError, match="without exit status"):
         ci.run(sandbox, "true", timeout=8)
+
+
+@pytest.mark.parametrize(
+    ("error_type", "feature", "enabled", "skip"),
+    [
+        (FeatureNotEnabledError, "gpu_sandboxes", "1", True),
+        (FeatureNotEnabledError, "gpu_sandboxes", "0", False),
+        (FeatureNotEnabledError, "other_feature", "1", False),
+        (ForbiddenError, "gpu_sandboxes", "1", False),
+    ],
+)
+def test_gpu_feature_skip(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    error_type: type[ForbiddenError],
+    feature: str,
+    enabled: str,
+    skip: bool,
+) -> None:
+    error = error_type(f"feature '{feature}' is not enabled for this organization", status_code=403)
+    client = FakeDaytona([error])
+    summary = tmp_path / "summary"
+    monkeypatch.setattr(ci, "Daytona", lambda: SimpleNamespace(v2=client))
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT), "--sha", "a" * 40])
+    monkeypatch.setenv("DAYTONA_API_KEY", "fixture")
+    monkeypatch.setenv("DAYTONA_GPU_SNAPSHOT", "daytona-gpu")
+    monkeypatch.setenv("DAYTONA_ALLOW_GPU_SKIP", enabled)
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+
+    if skip:
+        assert ci.main() == 0
+        notice = "Skipped: Daytona V2 GPU sandboxes not available yet"
+        assert f"::notice::{notice}" in capsys.readouterr().out
+        assert notice in summary.read_text()
+    else:
+        with pytest.raises(error_type) as caught:
+            ci.main()
+        assert caught.value is error
+        assert not summary.exists()
+    assert len(client.created_names) == 1

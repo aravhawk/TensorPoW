@@ -14,7 +14,14 @@ from dataclasses import dataclass
 from types import FrameType
 
 from daytona import Daytona, DaytonaV2Client
-from daytona.v2 import BadRequestError, LimitExceededError, NotFoundError, RateLimitError, Sandbox
+from daytona.v2 import (
+    BadRequestError,
+    FeatureNotEnabledError,
+    LimitExceededError,
+    NotFoundError,
+    RateLimitError,
+    Sandbox,
+)
 
 
 @dataclass(frozen=True)
@@ -403,23 +410,36 @@ def main() -> int:
         # Managed GPU images may be launchable without appearing in the project image list.
         if snapshot != DEFAULT_SNAPSHOT:
             ensure_gpu_snapshot(daytona, name=snapshot, image=snapshot_image, target=target)
-        sandbox = create_sandbox_with_quota_wait(
-            daytona,
-            GpuRequest(
-                name=sandbox_name(sha),
-                snapshot=snapshot,
-                target=target,
-                queue_timeout=gpu_queue_timeout_minutes,
-                labels={
-                    "repo": repository.replace("/", "-"),
-                    "commit": sha,
-                    "purpose": "tensorpow-cuda-ci",
-                    **({CI_RUN_LABEL: run_label} if (run_label := ci_run_label()) else {}),
-                },
-            ),
-            attempts=gpu_create_attempts,
-            wait_seconds=gpu_create_wait_seconds,
-        )
+        try:
+            sandbox = create_sandbox_with_quota_wait(
+                daytona,
+                GpuRequest(
+                    name=sandbox_name(sha),
+                    snapshot=snapshot,
+                    target=target,
+                    queue_timeout=gpu_queue_timeout_minutes,
+                    labels={
+                        "repo": repository.replace("/", "-"),
+                        "commit": sha,
+                        "purpose": "tensorpow-cuda-ci",
+                        **({CI_RUN_LABEL: run_label} if (run_label := ci_run_label()) else {}),
+                    },
+                ),
+                attempts=gpu_create_attempts,
+                wait_seconds=gpu_create_wait_seconds,
+            )
+        except FeatureNotEnabledError as exc:
+            if (
+                os.environ.get("DAYTONA_ALLOW_GPU_SKIP") != "1"
+                or "feature 'gpu_sandboxes' is not enabled" not in exc.message
+            ):
+                raise
+            notice = "Skipped: Daytona V2 GPU sandboxes not available yet"
+            print(f"::notice::{notice}", flush=True)
+            if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
+                with open(summary, "a", encoding="utf-8") as report:
+                    print(f"**{notice}**", file=report)
+            return 0
         target_label = target or "organization default"
         print(
             f"Started Daytona V2 H100 sandbox {sandbox.id} "
