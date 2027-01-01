@@ -161,7 +161,7 @@ def validate(approval: Approval) -> None:
         )
 
     pr_payload = api_json(f"pulls/{approval.pr_number}")
-    if str(pr_payload.get("state")) != "open":
+    if str(pr_payload.get("state")) != "open" or pr_payload.get("draft"):
         output("should_run", "false")
         return
 

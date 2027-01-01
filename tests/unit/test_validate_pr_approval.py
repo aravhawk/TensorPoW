@@ -58,6 +58,7 @@ def _run_gate(
     reviews: list[dict[str, Any]],
     artifact: dict[str, Any] | None = None,
     pr_state: str = "open",
+    draft: bool = False,
     pr_author: str = "contributor",
     head_repo: str = FORK,
 ) -> dict[str, str]:
@@ -77,6 +78,7 @@ def _run_gate(
     responses: dict[str, Any] = {
         "pulls/7": {
             "state": pr_state,
+            "draft": draft,
             "user": {"login": pr_author},
             "head": {"sha": HEAD_SHA, "repo": {"full_name": head_repo}, "ref": "feature"},
         },
@@ -342,6 +344,17 @@ def test_closed_pr_does_not_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
         tmp_path,
         monkeypatch,
         pr_state="closed",
+        reviews=[_review("aravhawk", "APPROVED", HEAD_SHA, "2026-10-24T10:00:00Z")],
+    )
+
+    assert outputs["should_run"] == "false"
+
+
+def test_draft_pr_does_not_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    outputs = _run_gate(
+        tmp_path,
+        monkeypatch,
+        draft=True,
         reviews=[_review("aravhawk", "APPROVED", HEAD_SHA, "2026-10-24T10:00:00Z")],
     )
 

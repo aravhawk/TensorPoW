@@ -257,7 +257,7 @@ jobs:
   publish-status:
     name: Publish PR CI status
     needs: [mark-pending, python, linux-x86-cpu, linux-arm-cpu, macos-arm-mps, daytona-cuda]
-    if: ${{ always() }}
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && always() }}
     permissions:
       statuses: write
     runs-on: ubuntu-latest

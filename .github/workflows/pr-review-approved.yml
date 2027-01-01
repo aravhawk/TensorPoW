@@ -1,4 +1,5 @@
 name: PR Review Approved
+run-name: ${{ github.event.pull_request.draft && 'Draft' || 'Ready' }} PR #${{ github.event.pull_request.number }}
 
 on:
   pull_request_review:
@@ -9,7 +10,7 @@ permissions: {}
 jobs:
   record:
     name: Record approved PR SHA
-    if: ${{ github.event.review.state == 'approved' }}
+    if: ${{ github.event.pull_request.draft == false && (github.event.review.state == 'approved') }}
     # upload-artifact uses the runtime token, not GITHUB_TOKEN.
     permissions: {}
     runs-on: ubuntu-latest

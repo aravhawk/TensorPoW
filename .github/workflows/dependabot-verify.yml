@@ -1,4 +1,5 @@
 name: Verify Dependabot PR
+run-name: ${{ github.event.pull_request.draft && 'Draft' || 'Ready' }} PR #${{ github.event.pull_request.number }}
 
 on:
   pull_request:
