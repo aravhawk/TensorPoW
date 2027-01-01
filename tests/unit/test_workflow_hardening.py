@@ -94,3 +94,12 @@ def test_dependabot_ci_is_bound_to_the_verified_head() -> None:
     assert ".headRefOid == env.HEAD_SHA" in merge
     assert '.context == "approved-pr-ci" and .state == "SUCCESS"' in merge
     assert '--auto --merge --match-head-commit "$HEAD_SHA"' in merge
+
+
+def test_draft_run_names_keep_the_pr_number() -> None:
+    directory = WORKFLOWS[0].parent
+    for name in ("pr-review-approved.yml", "dependabot-verify.yml"):
+        workflow = (directory / name).read_text()
+        # An unquoted space followed by # starts a YAML comment.
+        assert 'run-name: "' in workflow
+        assert ' PR #${{ github.event.pull_request.number }}"' in workflow

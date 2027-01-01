@@ -1,5 +1,5 @@
 name: PR Review Approved
-run-name: ${{ github.event.pull_request.draft && 'Draft' || 'Ready' }} PR #${{ github.event.pull_request.number }}
+run-name: "${{ github.event.pull_request.draft && 'Draft' || 'Ready' }} PR #${{ github.event.pull_request.number }}"
 
 on:
   pull_request_review:
