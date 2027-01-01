@@ -10,13 +10,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from daytona import (
-    Daytona,
-    DaytonaNotFoundError,
-    DaytonaV0Client,
-)
-from daytona.v0 import CreateSnapshotParams, Resources
-from daytona.v0.common.snapshot import Snapshot
+from daytona import Daytona, DaytonaV2Client
+from daytona.v2 import Image, NotFoundError
 
 DEFAULT_TEMPLATE = "daytona/snapshots/tensorpow-h100.json"
 DAYTONA_MANAGED_GPU_SNAPSHOT = "daytona-gpu"
@@ -27,7 +22,7 @@ class SnapshotSpec:
     name: str
     target: str | None
     image: str
-    resources: Resources
+    resources: dict[str, int | None]
 
 
 def parse_args() -> argparse.Namespace:
@@ -50,7 +45,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--activate",
         action="store_true",
-        help="Activate the snapshot if Daytona reports it as inactive.",
+        help="Wait for the V2 image to become ready.",
     )
     return parser.parse_args()
 
@@ -72,12 +67,12 @@ def load_spec(path: Path, target_override: str | None) -> SnapshotSpec:
         name=name,
         target=target,
         image=image,
-        resources=Resources(
-            cpu=optional_int(resources_payload, "cpu"),
-            memory=optional_int(resources_payload, "memory"),
-            disk=optional_int(resources_payload, "disk"),
-            gpu=1,
-        ),
+        resources={
+            "cpu": optional_int(resources_payload, "cpu"),
+            "memory": optional_int(resources_payload, "memory"),
+            "disk": optional_int(resources_payload, "disk"),
+            "gpu": 1,
+        },
     )
 
 
@@ -108,33 +103,19 @@ def optional_int(payload: dict[str, Any], key: str) -> int | None:
     return value
 
 
-def ensure_snapshot(daytona: DaytonaV0Client, spec: SnapshotSpec, *, create: bool) -> Snapshot:
+def ensure_snapshot(
+    daytona: DaytonaV2Client, spec: SnapshotSpec, *, create: bool, activate: bool = False
+) -> Image:
+    # V2 stores the disk as a named image. Compute is selected at sandbox creation.
     try:
-        snapshot = daytona.snapshot.get(spec.name)
-        print(
-            f"Found Daytona snapshot {snapshot.name!r}: "
-            f"state={snapshot.state!r}, image={snapshot.image_name!r}"
-        )
-        return snapshot
-    except DaytonaNotFoundError as exc:
-        if not create:
-            raise RuntimeError(f"Daytona snapshot {spec.name!r} does not exist") from exc
-        if spec.name == DAYTONA_MANAGED_GPU_SNAPSHOT:
-            raise RuntimeError(
-                f"Daytona GPU snapshot {spec.name!r} is managed by Daytona and cannot be "
-                "created here; check that GPU sandboxes are enabled for the organization."
-            ) from exc
-
-    print(f"Creating Daytona GPU snapshot {spec.name!r} from image {spec.image!r}.")
-    return daytona.snapshot.create(
-        CreateSnapshotParams(
-            name=spec.name,
-            image=spec.image,
-            resources=spec.resources,
-            region_id=spec.target,
-        ),
-        timeout=0,
-    )
+        image = daytona.images.get(spec.name, wait="ready" if activate else None, timeout=600)
+    except NotFoundError as exc:
+        if not create or spec.name == DAYTONA_MANAGED_GPU_SNAPSHOT:
+            raise RuntimeError(f"Daytona V2 image {spec.name!r} does not exist") from exc
+        image = daytona.images.pull(spec.image, name=spec.name, region=spec.target, timeout=600)
+    if image.status != "ready":
+        raise RuntimeError(f"Daytona image {spec.name!r} is {image.status}")
+    return image
 
 
 def main() -> int:
@@ -143,12 +124,9 @@ def main() -> int:
         raise ValueError("DAYTONA_API_KEY is required")
 
     spec = load_spec(Path(args.template), str(args.target) if args.target else None)
-    daytona = Daytona().v0
-    snapshot = ensure_snapshot(daytona, spec, create=not bool(args.no_create))
-
-    if bool(args.activate) and snapshot.state.lower() == "inactive":
-        snapshot = daytona.snapshot.activate(snapshot)
-        print(f"Activated Daytona snapshot {snapshot.name!r}; state={snapshot.state!r}")
+    snapshot = ensure_snapshot(
+        Daytona().v2, spec, create=not args.no_create, activate=args.activate
+    )
 
     target_label = spec.target or "organization default"
     print(f"Daytona GPU snapshot {snapshot.name!r} is configured for target {target_label!r}.")

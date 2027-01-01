@@ -8,13 +8,12 @@ from pathlib import Path
 from types import ModuleType
 
 import pytest
-from daytona.v0 import (
-    CreateSandboxFromSnapshotParams,
-    DaytonaBadRequestError,
-    DaytonaForbiddenError,
-    DaytonaNotFoundError,
-    DaytonaRateLimitError,
-    DaytonaTimeoutError,
+from daytona.v2 import (
+    BadRequestError,
+    ForbiddenError,
+    NotFoundError,
+    RateLimitError,
+    RequestTimeoutError,
     SandboxState,
 )
 
@@ -34,22 +33,24 @@ ci = _load_script()
 
 
 class FakeSnapshots:
+    status = "ready"
+
     def __init__(self, get_error: Exception | None = None) -> None:
         self.get_error = get_error
         self.created: list[object] = []
 
-    def get(self, name: str) -> object:
+    def get(self, name: str, **_: object) -> object:
         if self.get_error is not None:
             raise self.get_error
-        return object()
+        return self
 
-    def create(self, params: object, **_: object) -> object:
-        self.created.append(params)
-        return object()
+    def pull(self, image: str, **params: object) -> object:
+        self.created.append((image, params))
+        return self
 
 
 class FakeSandbox:
-    def __init__(self, sandbox_id: str, state: SandboxState = SandboxState.STARTED) -> None:
+    def __init__(self, sandbox_id: str, state: SandboxState = "started") -> None:
         self.id = sandbox_id
         self.state = state
         self.deleted = False
@@ -64,7 +65,7 @@ class FakeDaytona:
         create_errors: list[BaseException] | None = None,
         orphans: dict[str, FakeSandbox] | None = None,
     ) -> None:
-        self.snapshot = FakeSnapshots()
+        self.images = FakeSnapshots()
         self.create_errors = list(create_errors or [])
         self.create_timeouts: list[float] = []
         self.created_names: list[str | None] = []
@@ -72,56 +73,69 @@ class FakeDaytona:
         self.listed: list[FakeSandbox] = []
         self.list_queries: list[object] = []
 
-    def create(
-        self, params: CreateSandboxFromSnapshotParams, *, timeout: float = 60, **_: object
-    ) -> object:
-        self.create_timeouts.append(timeout)
-        self.created_names.append(params.name)
+    def create_gpu(self, image: str, *, name: str | None, **options: object) -> FakeDaytona:
+        assert image == "daytona-gpu"
+        assert options["gpu_type"] == "h100" and options["gpu_count"] == 1
+        assert options["lifecycle_policy"] == {
+            "idle_expiry_seconds": 900,
+            "on_idle_timeout": "delete",
+        }
+        self.created_names.append(name)
+        self.create_timeouts.append(0)
         if self.create_errors:
             raise self.create_errors.pop(0)
-        return object()
+        return self
 
-    def get(self, sandbox_id_or_name: str, request_timeout: float | None = None) -> FakeSandbox:
-        if sandbox_id_or_name not in self.orphans:
-            raise DaytonaNotFoundError("Sandbox not found", status_code=404)
-        return self.orphans[sandbox_id_or_name]
+    def wait(self, *, until: str, timeout: int) -> FakeDaytona:
+        assert until == "started"
+        self.create_timeouts[-1] = timeout
+        return self
 
-    def list(self, query: object = None, request_timeout: float | None = None) -> list[FakeSandbox]:
-        self.list_queries.append(query)
+    def find_by_name(self, name: str) -> list[FakeSandbox]:
+        if name not in self.orphans:
+            return []
+        sandbox = self.orphans[name]
+        sandbox.name = name
+        return [sandbox]
+
+    def search_iter(self, *, labels: dict[str, str]) -> list[FakeSandbox]:
+        self.list_queries.append(labels)
         return self.listed
 
 
 def test_default_gpu_snapshot_must_exist() -> None:
     daytona = FakeDaytona()
-    daytona.snapshot = FakeSnapshots(DaytonaNotFoundError("Snapshot not found", status_code=404))
+    daytona.images = FakeSnapshots(NotFoundError("Snapshot not found", status_code=404))
 
-    with pytest.raises(RuntimeError, match="shared 'earth' region"):
+    with pytest.raises(RuntimeError, match="registered GPU image"):
         ci.ensure_gpu_snapshot(daytona, name=ci.DEFAULT_SNAPSHOT, image="python:3.12")
-    assert daytona.snapshot.created == []
+    assert daytona.images.created == []
 
 
 def test_missing_custom_gpu_snapshot_is_created() -> None:
     daytona = FakeDaytona()
-    daytona.snapshot = FakeSnapshots(DaytonaNotFoundError("Snapshot not found", status_code=404))
+    daytona.images = FakeSnapshots(NotFoundError("Snapshot not found", status_code=404))
 
     ci.ensure_gpu_snapshot(daytona, name="tensorpow-gpu", image="python:3.12", target="earth")
 
-    assert len(daytona.snapshot.created) == 1
-    assert daytona.snapshot.created[0].region_id == "earth"
-    assert daytona.snapshot.created[0].resources.gpu == 1
+    assert len(daytona.images.created) == 1
+    assert daytona.images.created[0] == (
+        "python:3.12",
+        {"name": "tensorpow-gpu", "region": "earth", "timeout": 600},
+    )
 
 
 def test_snapshot_lookup_errors_other_than_not_found_propagate() -> None:
     daytona = FakeDaytona()
-    daytona.snapshot = FakeSnapshots(DaytonaBadRequestError("bad request", status_code=400))
+    daytona.images = FakeSnapshots(BadRequestError("bad request", status_code=400))
 
-    with pytest.raises(DaytonaBadRequestError):
+    with pytest.raises(BadRequestError):
         ci.ensure_gpu_snapshot(daytona, name="tensorpow-gpu", image="python:3.12")
 
 
 def test_create_timeout_outlasts_gpu_queue_timeout() -> None:
     daytona = FakeDaytona()
-    params = CreateSandboxFromSnapshotParams(snapshot="daytona-gpu", queue_timeout=10)
+    params = ci.GpuRequest(snapshot="daytona-gpu", queue_timeout=10)
 
     ci.create_sandbox_with_quota_wait(daytona, params, attempts=1, wait_seconds=1)
 
@@ -130,7 +144,7 @@ def test_create_timeout_outlasts_gpu_queue_timeout() -> None:
 
 def test_create_timeout_covers_gpu_queue_without_server_queue_timeout() -> None:
     daytona = FakeDaytona()
-    params = CreateSandboxFromSnapshotParams(snapshot="daytona-gpu")
+    params = ci.GpuRequest(snapshot="daytona-gpu")
 
     ci.create_sandbox_with_quota_wait(daytona, params, attempts=1, wait_seconds=1)
 
@@ -140,8 +154,8 @@ def test_create_timeout_covers_gpu_queue_without_server_queue_timeout() -> None:
 
 def test_gpu_quota_errors_are_retried(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(ci.time, "sleep", lambda _: None)
-    daytona = FakeDaytona([DaytonaBadRequestError("GPU quota exceeded", status_code=400)])
-    params = CreateSandboxFromSnapshotParams(snapshot="daytona-gpu", queue_timeout=1)
+    daytona = FakeDaytona([BadRequestError("GPU quota exceeded", status_code=400)])
+    params = ci.GpuRequest(snapshot="daytona-gpu", queue_timeout=1)
 
     ci.create_sandbox_with_quota_wait(daytona, params, attempts=2, wait_seconds=1)
 
@@ -149,13 +163,13 @@ def test_gpu_quota_errors_are_retried(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_region_errors_are_not_retried() -> None:
-    error = DaytonaBadRequestError(
+    error = BadRequestError(
         "Snapshot daytona-gpu is not available in region us-east-1", status_code=400
     )
     daytona = FakeDaytona([error])
-    params = CreateSandboxFromSnapshotParams(snapshot="daytona-gpu", queue_timeout=1)
+    params = ci.GpuRequest(snapshot="daytona-gpu", queue_timeout=1)
 
-    with pytest.raises(DaytonaBadRequestError, match="us-east-1"):
+    with pytest.raises(BadRequestError, match="us-east-1"):
         ci.create_sandbox_with_quota_wait(daytona, params, attempts=3, wait_seconds=1)
     assert len(daytona.create_timeouts) == 1
 
@@ -165,23 +179,23 @@ def test_non_daytona_errors_are_not_treated_as_gpu_quota() -> None:
 
 
 def test_quota_classification_needs_a_limit_error_about_gpus() -> None:
-    assert ci.is_gpu_quota_error(DaytonaRateLimitError("Too many requests", status_code=429))
+    assert ci.is_gpu_quota_error(RateLimitError("Too many requests", status_code=429))
     assert ci.is_gpu_quota_error(
-        DaytonaBadRequestError("Insufficient GPU capacity for H100", status_code=400)
+        BadRequestError("Insufficient GPU capacity for H100", status_code=400)
     )
     # Mentioning the "daytona-gpu" snapshot is not GPU context on its own.
     assert not ci.is_gpu_quota_error(
-        DaytonaBadRequestError("Snapshot daytona-gpu: not enough disk space", status_code=400)
+        BadRequestError("Snapshot daytona-gpu: not enough disk space", status_code=400)
     )
     assert not ci.is_gpu_quota_error(
-        DaytonaForbiddenError("Insufficient permissions for GPU sandboxes", status_code=403)
+        ForbiddenError("Insufficient permissions for GPU sandboxes", status_code=403)
     )
 
 
 def test_retries_use_a_fresh_sandbox_name(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(ci.time, "sleep", lambda _: None)
-    daytona = FakeDaytona([DaytonaBadRequestError("GPU quota exceeded", status_code=400)])
-    params = CreateSandboxFromSnapshotParams(name="tensorpow-cuda-run", snapshot="daytona-gpu")
+    daytona = FakeDaytona([BadRequestError("GPU quota exceeded", status_code=400)])
+    params = ci.GpuRequest(name="tensorpow-cuda-run", snapshot="daytona-gpu")
 
     ci.create_sandbox_with_quota_wait(daytona, params, attempts=2, wait_seconds=1)
 
@@ -191,12 +205,12 @@ def test_retries_use_a_fresh_sandbox_name(monkeypatch: pytest.MonkeyPatch) -> No
 def test_failed_create_deletes_sandbox_daytona_already_accepted() -> None:
     orphan = FakeSandbox("sandbox-1")
     daytona = FakeDaytona(
-        [DaytonaTimeoutError("Sandbox did not start in time")],
+        [RequestTimeoutError("Sandbox did not start in time")],
         orphans={"tensorpow-cuda-run-1": orphan},
     )
-    params = CreateSandboxFromSnapshotParams(name="tensorpow-cuda-run", snapshot="daytona-gpu")
+    params = ci.GpuRequest(name="tensorpow-cuda-run", snapshot="daytona-gpu")
 
-    with pytest.raises(DaytonaTimeoutError):
+    with pytest.raises(RequestTimeoutError):
         ci.create_sandbox_with_quota_wait(daytona, params, attempts=3, wait_seconds=1)
     assert orphan.deleted
     assert len(daytona.create_timeouts) == 1
@@ -205,7 +219,7 @@ def test_failed_create_deletes_sandbox_daytona_already_accepted() -> None:
 def test_cancelled_create_deletes_sandbox_daytona_already_accepted() -> None:
     orphan = FakeSandbox("sandbox-1")
     daytona = FakeDaytona([KeyboardInterrupt()], orphans={"tensorpow-cuda-run-1": orphan})
-    params = CreateSandboxFromSnapshotParams(name="tensorpow-cuda-run", snapshot="daytona-gpu")
+    params = ci.GpuRequest(name="tensorpow-cuda-run", snapshot="daytona-gpu")
 
     with pytest.raises(KeyboardInterrupt):
         ci.create_sandbox_with_quota_wait(daytona, params, attempts=3, wait_seconds=1)
@@ -228,7 +242,7 @@ def test_zero_queue_timeout_is_rejected() -> None:
 
 def test_cleanup_deletes_only_live_sandboxes_for_this_run() -> None:
     live = FakeSandbox("live")
-    gone = FakeSandbox("gone", SandboxState.DESTROYED)
+    gone = FakeSandbox("gone", "destroyed")
     daytona = FakeDaytona()
     daytona.listed = [live, gone]
 
@@ -236,7 +250,7 @@ def test_cleanup_deletes_only_live_sandboxes_for_this_run() -> None:
 
     assert live.deleted and not gone.deleted
     query = daytona.list_queries[0]
-    assert query.labels == {ci.CI_RUN_LABEL: "123-1"}
+    assert query == {ci.CI_RUN_LABEL: "123-1"}
 
 
 def test_ci_run_label_comes_from_github_actions(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -267,3 +281,16 @@ def test_untrusted_sandbox_output_cannot_issue_workflow_commands(
     ci.print_untrusted_output(f"::{token}::\n", token=token)
     second = capsys.readouterr().out.splitlines()
     assert second[0] != f"::stop-commands::{token}"
+
+
+def test_v2_process_output_and_missing_exit_code() -> None:
+    from unittest.mock import Mock
+
+    sandbox = Mock()
+    sandbox.exec.return_value.output = "ok"
+    sandbox.exec.return_value.exit_code = 0
+    assert ci.run(sandbox, "true", timeout=8).output == "ok"
+    sandbox.exec.assert_called_once_with("true", cwd=None, timeout=8, execution_timeout=8)
+    sandbox.exec.return_value.exit_code = None
+    with pytest.raises(RuntimeError, match="without exit status"):
+        ci.run(sandbox, "true", timeout=8)

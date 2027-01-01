@@ -13,21 +13,18 @@ import uuid
 from dataclasses import dataclass
 from types import FrameType
 
-from daytona import (
-    Daytona,
-    DaytonaBadRequestError,
-    DaytonaNotFoundError,
-    DaytonaRateLimitError,
-    DaytonaV0Client,
-)
-from daytona.v0 import (
-    CreateSandboxFromSnapshotParams,
-    CreateSnapshotParams,
-    ListSandboxesQuery,
-    Resources,
-    Sandbox,
-    SandboxState,
-)
+from daytona import Daytona, DaytonaV2Client
+from daytona.v2 import BadRequestError, LimitExceededError, NotFoundError, RateLimitError, Sandbox
+
+
+@dataclass(frozen=True)
+class GpuRequest:
+    snapshot: str
+    name: str | None = None
+    target: str | None = None
+    queue_timeout: int | None = None
+    labels: dict[str, str] | None = None
+
 
 DEFAULT_REPOSITORY = "aravhawk/TensorPoW"
 DEFAULT_SNAPSHOT = "daytona-gpu"
@@ -83,10 +80,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--target",
         default=os.environ.get("DAYTONA_TARGET"),
-        help=(
-            "Optional Daytona target/region. Leave unset for shared GPU sandboxes, "
-            "which Daytona schedules in its global 'earth' region."
-        ),
+        help=("Optional Daytona V2 region. Leave unset for automatic scheduling."),
     )
     parser.add_argument(
         "--snapshot-image",
@@ -181,10 +175,12 @@ def validate_retry_settings(
 
 def run(sandbox: Sandbox, command: str, *, cwd: str | None = None, timeout: int) -> CommandResult:
     print(f"\n$ {command}", flush=True)
-    response = sandbox.process.exec(command, cwd=cwd, timeout=timeout)
-    output = str(response.result)
+    response = sandbox.exec(command, cwd=cwd, timeout=timeout, execution_timeout=timeout)
+    output = response.output
     if output:
         print_untrusted_output(output)
+    if response.exit_code is None:
+        raise RuntimeError(f"Command ended without exit status: {response.reason}")
     result = CommandResult(exit_code=int(response.exit_code), output=output)
     if result.exit_code != 0:
         raise RuntimeError(f"command failed with exit code {result.exit_code}: {command}")
@@ -215,10 +211,10 @@ def shell_join(*parts: str) -> str:
 
 
 def is_gpu_quota_error(exc: BaseException) -> bool:
-    if isinstance(exc, DaytonaRateLimitError):
+    if isinstance(exc, RateLimitError):
         return True
     # Daytona reports quota and resource-limit rejections as HTTP 400.
-    if not isinstance(exc, DaytonaBadRequestError):
+    if not isinstance(exc, (BadRequestError, LimitExceededError)):
         return False
     message = str(exc).lower()
     has_gpu_context = GPU_WORD_RE.search(message) is not None
@@ -248,21 +244,18 @@ def ci_run_label() -> str | None:
     return f"{run_id}-{os.environ.get('GITHUB_RUN_ATTEMPT', '1')}"
 
 
-def delete_orphaned_sandbox(daytona: DaytonaV0Client, name: str) -> None:
+def delete_orphaned_sandbox(daytona: DaytonaV2Client, name: str) -> None:
     """Delete a sandbox that Daytona accepted before a create call failed."""
 
-    try:
-        sandbox = daytona.get(name, request_timeout=10)
-    except DaytonaNotFoundError:
-        return
-    print(f"Deleting Daytona sandbox {sandbox.id} left by a failed create", flush=True)
-    # Don't wait for 'destroyed': a cancelled job only has seconds to clean up.
-    sandbox.delete(timeout=60)
+    for sandbox in daytona.find_by_name(name):
+        if sandbox.name == name and sandbox.state not in ("destroyed", "destroying"):
+            print(f"Deleting orphaned Daytona sandbox {sandbox.id}", flush=True)
+            sandbox.delete(timeout=60)
 
 
 def create_sandbox_with_quota_wait(
-    daytona: DaytonaV0Client,
-    params: CreateSandboxFromSnapshotParams,
+    daytona: DaytonaV2Client,
+    params: GpuRequest,
     *,
     attempts: int,
     wait_seconds: int,
@@ -274,23 +267,30 @@ def create_sandbox_with_quota_wait(
     for attempt in range(1, attempts + 1):
         # A fresh name per attempt, so a retry never collides with a sandbox that a
         # failed attempt left behind while it is still being deleted.
-        attempt_params = (
-            params.model_copy(update={"name": f"{params.name}-{attempt}"})
-            if params.name
-            else params
-        )
+        name = f"{params.name}-{attempt}" if params.name else None
         try:
-            return daytona.create(attempt_params, timeout=create_timeout)
+            sandbox = daytona.create_gpu(
+                params.snapshot,
+                gpu_type="h100",
+                gpu_count=1,
+                name=name,
+                region=params.target,
+                labels=params.labels,
+                user="root",
+                wait_seconds=0,
+                lifecycle_policy={"idle_expiry_seconds": 900, "on_idle_timeout": "delete"},
+                create_timeout_seconds=queue_wait_minutes * 60 if params.queue_timeout else None,
+            )
+            return sandbox.wait(until="started", timeout=create_timeout)
         except BaseException as exc:
             # A create can time out, fail, or be cancelled after Daytona has accepted
             # (and queued) the sandbox, leaving no handle to delete it; find it by name.
-            if attempt_params.name:
+            if name:
                 try:
-                    delete_orphaned_sandbox(daytona, attempt_params.name)
+                    delete_orphaned_sandbox(daytona, name)
                 except Exception as cleanup_exc:
                     print(
-                        f"Failed to clean up Daytona sandbox {attempt_params.name!r}: "
-                        f"{cleanup_exc}",
+                        f"Failed to clean up Daytona sandbox {name!r}: {cleanup_exc}",
                         file=sys.stderr,
                         flush=True,
                     )
@@ -340,35 +340,27 @@ def assert_expected_gpu(
 
 
 def ensure_gpu_snapshot(
-    daytona: DaytonaV0Client, *, name: str, image: str, target: str | None = None
+    daytona: DaytonaV2Client, *, name: str, image: str, target: str | None = None
 ) -> None:
     try:
-        daytona.snapshot.get(name)
-    except DaytonaNotFoundError as exc:
+        image_info = daytona.images.get(name, wait="ready", timeout=600)
+    except NotFoundError as exc:
         if name == DEFAULT_SNAPSHOT:
             raise RuntimeError(
-                f"Daytona GPU snapshot {name!r} was not found. "
-                "Daytona provides this prebuilt GPU snapshot in its shared 'earth' region."
+                f"Daytona V2 GPU image {name!r} was not found. "
+                "Set DAYTONA_GPU_SNAPSHOT to a registered GPU image."
             ) from exc
-        print(f"Daytona GPU snapshot {name!r} was not found; creating it from {image!r}.")
-        daytona.snapshot.create(
-            CreateSnapshotParams(
-                name=name,
-                image=image,
-                region_id=target,
-                resources=Resources(gpu=1),
-            ),
-            timeout=0,
-        )
+        image_info = daytona.images.pull(image, name=name, region=target, timeout=600)
+    if image_info.status != "ready":
+        raise RuntimeError(f"Daytona image {name!r} is {image_info.status}")
 
 
-def cleanup_run_sandboxes(daytona: DaytonaV0Client, run_label: str) -> int:
+def cleanup_run_sandboxes(daytona: DaytonaV2Client, run_label: str) -> int:
     """Delete every live sandbox labelled with this CI run; return how many."""
 
     deleted = 0
-    query = ListSandboxesQuery(labels={CI_RUN_LABEL: run_label})
-    for sandbox in daytona.list(query, request_timeout=30):
-        if sandbox.state in (SandboxState.DESTROYED, SandboxState.DESTROYING):
+    for sandbox in daytona.search_iter(labels={CI_RUN_LABEL: run_label}):
+        if sandbox.state in ("destroyed", "destroying"):
             continue
         print(f"Deleting leftover Daytona sandbox {sandbox.id}", flush=True)
         sandbox.delete(timeout=60)
@@ -384,7 +376,7 @@ def main() -> int:
         run_label = ci_run_label()
         if run_label is None:
             raise ValueError("--cleanup only works inside GitHub Actions (GITHUB_RUN_ID unset)")
-        client = Daytona().v0
+        client = Daytona().v2
         deleted = cleanup_run_sandboxes(client, run_label)
         print(f"Deleted {deleted} leftover Daytona sandbox(es) for run {run_label}.")
         return 0
@@ -404,20 +396,19 @@ def main() -> int:
 
     validate_inputs(repository, sha, snapshot, snapshot_image, expected_device_tokens)
     validate_retry_settings(gpu_create_attempts, gpu_create_wait_seconds, gpu_queue_timeout_minutes)
-    daytona = Daytona().v0
+    daytona = Daytona().v2
     sandbox: Sandbox | None = None
 
     try:
-        ensure_gpu_snapshot(daytona, name=snapshot, image=snapshot_image, target=target)
+        # Managed GPU images may be launchable without appearing in the project image list.
+        if snapshot != DEFAULT_SNAPSHOT:
+            ensure_gpu_snapshot(daytona, name=snapshot, image=snapshot_image, target=target)
         sandbox = create_sandbox_with_quota_wait(
             daytona,
-            CreateSandboxFromSnapshotParams(
+            GpuRequest(
                 name=sandbox_name(sha),
                 snapshot=snapshot,
                 target=target,
-                language="python",
-                ephemeral=True,
-                auto_stop_interval=15,
                 queue_timeout=gpu_queue_timeout_minutes,
                 labels={
                     "repo": repository.replace("/", "-"),
@@ -431,7 +422,7 @@ def main() -> int:
         )
         target_label = target or "organization default"
         print(
-            f"Created Daytona sandbox {sandbox.id} "
+            f"Started Daytona V2 H100 sandbox {sandbox.id} "
             f"from snapshot {snapshot!r} in target {target_label!r}"
         )
 
@@ -488,7 +479,7 @@ def main() -> int:
             # Don't let a slow or failed teardown replace the test result; in Actions
             # the cleanup step retries deletion of anything left behind.
             try:
-                sandbox.delete(timeout=120, wait=True)
+                sandbox.delete(timeout=120)
             except Exception as exc:
                 print(f"Failed to delete Daytona sandbox {sandbox.id}: {exc}", file=sys.stderr)
 
