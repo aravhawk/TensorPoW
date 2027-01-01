@@ -46,7 +46,7 @@ jobs:
   ci:
     name: PR CI
     needs: trust
-    if: ${{ needs.trust.outputs.should_run == 'true' }}
+    if: ${{ github.event.pull_request.draft == false && (needs.trust.outputs.should_run == 'true') }}
     permissions:
       contents: read
       statuses: write

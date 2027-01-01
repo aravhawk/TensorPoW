@@ -189,3 +189,15 @@ This repository was first published under the MIT License,
 notice is preserved in `NOTICE` and `LICENSES/MIT-Tensorcoin-2024.txt`.
 Apache 2.0 does not relicense that historic MIT-licensed material as
 exclusively owner-controlled. See `NOTICE` for licensing scope.
+
+### Daytona H100 CI
+
+Only the GPU jobs and GPU snapshot setup use Daytona V0 at `https://app.daytona.io/api`
+with the existing `DAYTONA_API_KEY`. CPU and MPS run on GitHub runners.
+The H100 job requests spot capacity on every attempt, checks the allocation and
+device, runs CUDA determinism, and cleans up the sandbox. If spot capacity is
+unavailable, the job fails without falling back to on-demand GPUs.
+
+**TODO by January 7, 2027:** Move GPU setup, launch, and cleanup to V2 as soon
+as Daytona ships V2 GPU support. V0 retires for the personal account that day.
+The daily CI reminder warns from January 5, 2027 UTC. Remove it after migration.

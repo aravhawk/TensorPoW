@@ -1,0 +1,21 @@
+name: Daytona GPU migration reminder
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  reminder:
+    runs-on: ubuntu-latest
+    steps:
+      # TODO: Remove after migrating the H100 runner and snapshot setup to V2.
+      - name: Check Daytona V0 retirement deadline
+        run: |
+          if [[ $(date -u +%Y%m%d) -ge 20270105 ]]; then
+            message="Move GPU workloads to Daytona V2 as soon as GPU support ships. Personal account V0 retirement date is January 7, 2027."
+            echo "::warning title=Daytona V0 GPU retirement::$message"
+            echo "## ⚠️ $message" >> "$GITHUB_STEP_SUMMARY"
+          fi

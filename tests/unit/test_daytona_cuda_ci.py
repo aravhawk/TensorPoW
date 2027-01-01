@@ -5,7 +5,7 @@ from __future__ import annotations
 import importlib.util
 import sys
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 import pytest
 from daytona.v0 import (
@@ -75,6 +75,7 @@ class FakeDaytona:
     def create(
         self, params: CreateSandboxFromSnapshotParams, *, timeout: float = 60, **_: object
     ) -> object:
+        assert params.spot is True
         self.create_timeouts.append(timeout)
         self.created_names.append(params.name)
         if self.create_errors:
@@ -267,3 +268,31 @@ def test_untrusted_sandbox_output_cannot_issue_workflow_commands(
     ci.print_untrusted_output(f"::{token}::\n", token=token)
     second = capsys.readouterr().out.splitlines()
     assert second[0] != f"::stop-commands::{token}"
+
+
+def test_spot_capacity_failure_is_explicit(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ci.time, "sleep", lambda _: None)
+    errors = [
+        DaytonaBadRequestError("Insufficient GPU capacity", status_code=400) for _ in range(2)
+    ]
+    daytona = FakeDaytona(errors)
+    params = CreateSandboxFromSnapshotParams(snapshot="daytona-gpu", spot=False)
+    with pytest.raises(
+        RuntimeError, match="H100 spot capacity unavailable after 2 attempts"
+    ) as error:
+        ci.create_sandbox_with_quota_wait(daytona, params, attempts=2, wait_seconds=1)
+    assert error.value.__cause__ is errors[-1]
+    assert len(daytona.create_timeouts) == 2
+
+
+def test_unconfirmed_spot_allocation_is_deleted(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = FakeDaytona()
+    sandbox = FakeSandbox("unexpected-on-demand")
+    monkeypatch.setattr(sandbox, "spot", False, raising=False)
+    monkeypatch.setattr(client, "create", lambda *args, **kwargs: sandbox)
+    monkeypatch.setattr(ci, "Daytona", lambda: SimpleNamespace(v0=client))
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT), "--sha", "a" * 40])
+    monkeypatch.setenv("DAYTONA_API_KEY", "fixture")
+    with pytest.raises(RuntimeError, match="refusing on-demand GPU"):
+        ci.main()
+    assert sandbox.deleted

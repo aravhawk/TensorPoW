@@ -23,6 +23,7 @@ from daytona import (
 from daytona.v0 import (
     CreateSandboxFromSnapshotParams,
     CreateSnapshotParams,
+    DaytonaQueueTimeoutError,
     ListSandboxesQuery,
     Resources,
     Sandbox,
@@ -267,8 +268,8 @@ def create_sandbox_with_quota_wait(
     attempts: int,
     wait_seconds: int,
 ) -> Sandbox:
-    # On-demand GPU sandboxes queue server-side until capacity frees up, so the
-    # client timeout must outlast the queue wait plus sandbox startup.
+    # Force spot on every attempt, including retries with a fresh name.
+    params = params.model_copy(update={"spot": True})
     queue_wait_minutes = params.queue_timeout or DEFAULT_GPU_QUEUE_WAIT_MINUTES
     create_timeout = queue_wait_minutes * 60 + SANDBOX_START_TIMEOUT_SECONDS
     for attempt in range(1, attempts + 1):
@@ -294,12 +295,18 @@ def create_sandbox_with_quota_wait(
                         file=sys.stderr,
                         flush=True,
                     )
+            if isinstance(exc, DaytonaQueueTimeoutError):
+                raise RuntimeError(
+                    "Daytona V0 H100 spot capacity unavailable: queue timed out"
+                ) from exc
             if not is_gpu_quota_error(exc):
                 raise
             if attempt == attempts:
-                raise
+                raise RuntimeError(
+                    f"Daytona V0 H100 spot capacity unavailable after {attempts} attempts: {exc}"
+                ) from exc
             print(
-                "Daytona GPU quota is currently unavailable; "
+                "Daytona V0 H100 spot capacity is currently unavailable; "
                 f"waiting {wait_seconds}s before retry {attempt + 1}/{attempts}.",
                 flush=True,
             )
@@ -429,9 +436,11 @@ def main() -> int:
             attempts=gpu_create_attempts,
             wait_seconds=gpu_create_wait_seconds,
         )
+        if not sandbox.spot:
+            raise RuntimeError("Daytona V0 did not confirm spot allocation; refusing on-demand GPU")
         target_label = target or "organization default"
         print(
-            f"Created Daytona sandbox {sandbox.id} "
+            f"Created Daytona V0 spot GPU sandbox {sandbox.id} "
             f"from snapshot {snapshot!r} in target {target_label!r}"
         )
 
